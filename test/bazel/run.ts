@@ -17,6 +17,7 @@ import { Agent, createServer, request } from "node:http";
 import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import { join } from "node:path";
 import { SignJWT } from "jose";
+import { actionResult } from "../messages.ts";
 import type { Ask, Told } from "./worker.ts";
 
 const ROOT = join(import.meta.dirname, "../..");
@@ -29,6 +30,8 @@ const as = UID === undefined ? {} : { uid: UID, gid: UID };
 const tmp = mkdtempSync("/tmp/real-bazel-");
 const give = (path: string) => UID !== undefined && chownSync(path, UID, UID);
 give(tmp);
+/** For the commands that are not Bazel; Bazel's own limit is in run(). */
+const limited = { timeout: 60_000, killSignal: "SIGKILL" } as const;
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 
 function want(held: unknown, what: string): asserts held {
@@ -150,7 +153,11 @@ async function stop() {
 }
 
 async function ask(question: Ask): Promise<Told> {
-	const response = await fetch(`${base}/test`, { method: "POST", body: JSON.stringify(question) });
+	const response = await fetch(`${base}/test`, {
+		method: "POST",
+		body: JSON.stringify(question),
+		signal: AbortSignal.timeout(30_000),
+	});
 	want(response.ok, `/test answers 200, not ${response.status}`);
 	return (await response.json()) as Told;
 }
@@ -208,7 +215,13 @@ let outputBase = "";
 /** Bazel 8 has the breaker too, but does not count refusals as failures. */
 let nine = true;
 
-function run(login: string, args: string[], rc = bazelrc): Promise<{ code: number | null; output: string }> {
+/** Ends when Bazel does. Kills it when `abandon` says so, or after 5 minutes. */
+function run(
+	login: string,
+	args: string[],
+	rc = bazelrc,
+	abandon?: AbortSignal,
+): Promise<{ code: number | null; output: string }> {
 	const child = spawn(
 		bazel,
 		[`--output_base=${outputBase}`, "--nohome_rc", "--nosystem_rc", `--bazelrc=${rc}`, ...args],
@@ -221,7 +234,23 @@ function run(login: string, args: string[], rc = bazelrc): Promise<{ code: numbe
 	let output = "";
 	child.stdout.on("data", (data) => (output += data));
 	child.stderr.on("data", (data) => (output += data));
-	return new Promise((resolve, reject) => child.on("error", reject).on("close", (code) => resolve({ code, output })));
+	const kill = () => {
+		child.kill("SIGKILL");
+		// The actions belong to Bazel's server, which outlives the command.
+		const pid = join(outputBase, "server/server.pid.txt");
+		if (existsSync(pid)) spawnSync("kill", ["-KILL", readFileSync(pid, "utf8").trim()], limited);
+	};
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			kill();
+			reject(new Error(`bazel ${args[0]} took over 5 minutes:\n${output.slice(-3000)}`));
+		}, 300_000);
+		abandon?.addEventListener("abort", kill);
+		child.on("error", reject).on("close", (code) => {
+			clearTimeout(timer);
+			resolve({ code, output });
+		});
+	});
 }
 
 const COMMON = ["--color=no", "--curses=no", "--lockfile_mode=off", `--repository_cache=${join(tmp, "repos")}`];
@@ -240,17 +269,22 @@ async function build(
 	rmSync(spawnLog, { force: true });
 	const began = Date.now();
 	const rc = plan.breaker === false ? `${bazelrc}-no-breaker` : bazelrc;
-	const running = run(login, ["test", "//...", ...COMMON, `--execution_log_json_file=${spawnLog}`, ...args], rc);
-	await Promise.all([during(), running]);
-	const { code, output } = await running;
+	const abandon = new AbortController();
+	const command = ["test", "//...", ...COMMON, `--execution_log_json_file=${spawnLog}`, ...args];
+	const both = [run(login, command, rc, abandon.signal), during()] as const;
+	const [{ code, output }] = await Promise.all(both).catch(async (error) => {
+		abandon.abort();
+		await Promise.allSettled(both); // or it would go on into the next row
+		throw error;
+	});
 	const seconds = Math.round((Date.now() - began) / 100) / 10;
 	want(existsSync(spawnLog), `Bazel ran actions:\n${output.slice(-6000)}`);
 	const spawns = (JSON.parse(`[${readFileSync(spawnLog, "utf8").replace(/^\}\s*\{/gm, "},{")}]`) as Spawn[]).filter(
 		(one) => one.remoteCacheable,
 	);
 	const hits = spawns.filter((one) => one.runner === "remote cache hit").length;
-	const warnings = [...output.matchAll(/^WARNING: .*(?:(?<=Remote Cache: \d.*)\n.*)?/gm)]
-		.map(([text]) => text.replace("\n", ": "))
+	const warnings = [...output.matchAll(/^WARNING: .*(?:\n+[a-z].*)*/gm)]
+		.map(([text]) => text.replace(/\n+/g, ": "))
 		.filter((text) => !text.includes("transmitted in plaintext"));
 	const seen = alive() ? (await ask({})).seen : [];
 	const statuses = Object.entries(
@@ -260,7 +294,7 @@ async function build(
 		`  ${seconds} s, exit ${code}, ${hits} of ${spawns.length} hits, ${seen.length} requests:`,
 		statuses.map(([kind, all]) => `${all?.length} ${kind}`).join(", "),
 	);
-	for (const line of new Set(warnings)) console.log(`  | ${line.slice(0, 300)}`);
+	for (const line of new Set(warnings)) console.log(`  | ${line.slice(0, 700)}`);
 	if (code !== 0) console.log(output.slice(-4000).replace(/^/gm, "  | "));
 	return { code, output, warnings, spawns, hits, seen, seconds };
 }
@@ -294,9 +328,36 @@ async function fill() {
 const reasons = (one: Build) =>
 	one.warnings.filter((text) => text !== CUT_OFF && !(!nine && /: \d+ errors during bulk transfer:/.test(text)));
 
+const NO_TOKEN = "401 Unauthorized: no valid token for this project, check the netrc entry for this host";
+const READ_ONLY = "403 Forbidden: this token may only read";
+
+/**
+ * Bazel gave the server's `reason` once, and beside `more` it warned of nothing else. Failed transfers may
+ * also come as lists, which must name that reason only. `listed`: there it is in such lists and nowhere else.
+ */
+function says(one: Build, reason: string, { more = [] as string[], listed = false } = {}) {
+	const isList = (text: string) => /^WARNING: Remote Cache: (\d+|Multiple) errors during bulk transfer: /.test(text);
+	const lists = one.warnings.filter(isList);
+	for (const list of lists) {
+		want(list.includes(reason), `the list gives the reason: ${list}`);
+		const rest = [
+			reason,
+			CUT_OFF.slice("WARNING: Remote Cache: ".length),
+			/com\.google\.[\w.]+Exception/g,
+		].reduce<string>((text, part) => text.replaceAll(part, ""), list.slice(list.indexOf("transfer: ") + 10));
+		want(/^[: ]*$/.test(rest), `the list gives no other reason: ${list}`);
+	}
+	if (listed) want(lists.length > 0, "there is a list of failed transfers");
+	const expected = [...more, ...(listed ? [] : [`WARNING: Remote Cache: ${reason}`])].sort().join("\n");
+	const others = one.warnings.filter((text) => !isList(text));
+	want(others.sort().join("\n") === expected, `Bazel warns:\n${expected}\nand not:\n${others.join("\n")}`);
+}
+
 // --- The rows. Each returns its numbers.
 
-const rows: [name: string, run: () => Promise<string>, only?: "9 only"][] = [
+const SAME_ON_8 = "the breaker changes nothing in Bazel 8, so this is the row with it again";
+
+const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 	[
 		"1 a second machine gets every action from the cache",
 		async () => {
@@ -404,15 +465,15 @@ const rows: [name: string, run: () => Promise<string>, only?: "9 only"][] = [
 		},
 	],
 	["6 max_requests in the middle of a build, with the circuit breaker", () => spent("middle", true)],
-	["6 max_requests in the middle of a build, without it", () => spent("middle", false), "9 only"],
+	["6 max_requests in the middle of a build, without it", () => spent("middle", false), SAME_ON_8],
 	["6 max_requests before a build, with the circuit breaker", () => spent("before", true)],
-	["6 max_requests before a build, without it", () => spent("before", false), "9 only"],
+	["6 max_requests before a build, without it", () => spent("before", false), SAME_ON_8],
 	[
 		"8 an unreadable .netrc",
 		async () => {
 			const locked = netrc(annsToken);
 			chmodSync(locked, 0);
-			want(spawnSync("cat", [locked], as).status !== 0, "the file cannot be read");
+			want(spawnSync("cat", [locked], { ...as, ...limited }).status !== 0, "the file cannot be read");
 			const one = await build(locked);
 			green(one);
 			want(one.hits === 0 && one.seen.length > 0, "Bazel asked and got nothing");
@@ -420,6 +481,9 @@ const rows: [name: string, run: () => Promise<string>, only?: "9 only"][] = [
 				one.seen.every(({ status }) => status === 401),
 				"every answer was 401",
 			);
+			const unreadable = `Failed to parse ${locked}: ${locked} (Permission denied)`;
+			const more = [`WARNING: ${unreadable}`, `WARNING: Error parsing the .netrc file: ${unreadable}.`];
+			says(one, NO_TOKEN, { more: nine ? [...more, CUT_OFF] : more });
 			return `${one.seen.length} requests, ${one.warnings.length} warnings`;
 		},
 	],
@@ -427,11 +491,11 @@ const rows: [name: string, run: () => Promise<string>, only?: "9 only"][] = [
 		"8 a token expires in the middle of a build",
 		async () => {
 			await fill();
-			const expires = now() + 8;
+			const expires = now() + 1800;
 			const one = await build(netrc(await idToken(BRANCH, expires)), [], { hold: 60 }, async () => {
 				await until("a request is held", async () => (await ask({})).seen.length > 60);
-				want(now() < expires, "the token was still good then");
-				await until("the token has expired", async () => now() > expires);
+				want((await ask({})).now < expires, "the token was still good then");
+				want((await ask({ ahead: 1801 })).now > expires, "the token has expired");
 				await ask({ hold: 1e9 });
 			});
 			green(one);
@@ -444,6 +508,7 @@ const rows: [name: string, run: () => Promise<string>, only?: "9 only"][] = [
 				"every later one got 401",
 			);
 			want(one.hits > 0 && one.hits < one.spawns.length, "some actions were hits and some ran here");
+			says(one, NO_TOKEN, { more: nine ? [CUT_OFF] : [] });
 			return `${one.hits} hits, ${one.seen.length - 60} requests after it, ${one.warnings.length} warnings`;
 		},
 	],
@@ -484,7 +549,8 @@ const rows: [name: string, run: () => Promise<string>, only?: "9 only"][] = [
 		},
 	],
 	[
-		"2 a reader uploads",
+		// The breaker would end the uploads after a dozen, and here each one must be refused.
+		"2 a reader uploads, without the circuit breaker",
 		async () => {
 			await empty();
 			const one = await build(ann, ["--remote_upload_local_results=true"], { breaker: false });
@@ -494,11 +560,22 @@ const rows: [name: string, run: () => Promise<string>, only?: "9 only"][] = [
 				puts.every(({ status }) => status === 403),
 				"every upload got 403",
 			);
+			// Bazel sends no result once its files are refused, so this one is sent by hand.
+			want(!with_(one, "PUT", "ac").length, "Bazel sent no result itself");
+			const put = async (login: string) => {
+				const headers = { Authorization: `Basic ${btoa(`someone:${login}`)}` };
+				return (await fetch(`${base}/demo/ac/${"a".repeat(64)}`, { method: "PUT", headers, body: actionResult([]) }))
+					.status;
+			};
+			const status = await put(annsToken);
+			want(status === 403, `a reader's result gets 403, not ${status}`);
 			const { results, files, objects } = await stored();
 			want(results + files + objects === 0, `nothing is stored, not ${results} results, ${files} files`);
+			want((await put(await idToken(MAIN))) === 200, "main's job may store that same result");
 			green(one);
 			want(reasons(one).length <= 1, "one warning at most");
-			return `${puts.length} uploads refused, ${one.warnings.length} warnings`;
+			says(one, READ_ONLY, { listed: !nine });
+			return `${puts.length} uploads and a result refused, ${one.warnings.length} warnings`;
 		},
 	],
 ];
@@ -534,20 +611,25 @@ const migrated = spawnSync(wrangler, ["d1", "migrations", "apply", "DB_DEMO", "-
 	cwd: tmp,
 	env: quiet,
 	encoding: "utf8",
+	...limited,
 });
 want(migrated.status === 0, `the migrations apply:\n${migrated.stdout}${migrated.stderr}`);
 
 const table: string[] = [];
 let red = 0;
 for (bazel of process.argv.slice(2)) {
-	const version = spawnSync(bazel, ["--version"], { encoding: "utf8" }).stdout.trim();
+	const version = spawnSync(bazel, ["--version"], { encoding: "utf8", ...limited }).stdout.trim();
 	nine = !version.includes(" 8.");
 	outputBase = join(tmp, `out-${version.replace(/\W+/g, "-")}`);
 	rmSync(workspace, { recursive: true, force: true });
 	cpSync(join(import.meta.dirname, "workspace"), workspace, { recursive: true });
-	spawnSync("chown", ["-R", `${UID ?? process.getuid?.()}`, workspace]);
-	for (const [name, row, only] of rows) {
-		if (only && !nine) continue;
+	spawnSync("chown", ["-R", `${UID ?? process.getuid?.()}`, workspace], limited);
+	for (const [name, row, only9] of rows) {
+		if (only9 && !nine) {
+			table.push(`${version}  skipped  ${name}: ${only9}`);
+			console.log(`\n${table.at(-1)}`);
+			continue;
+		}
 		console.log(`\n${version}: row ${name}`);
 		const began = Date.now();
 		let line: string;

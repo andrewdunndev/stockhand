@@ -7,7 +7,9 @@ export interface Ask {
 	sql?: string;
 	/** Objects to overwrite, or with null to delete. */
 	objects?: Record<string, string | null>;
-	/** Forget the requests seen so far, and any hold or count. */
+	/** Seconds that the Worker's clock runs ahead. */
+	ahead?: number;
+	/** Forget the requests seen so far, and any hold, count or time ahead. */
 	forget?: boolean;
 	/** Let this many requests through and hold the others. */
 	hold?: number;
@@ -17,6 +19,8 @@ export interface Ask {
 export interface Told {
 	rows: Record<string, unknown>[];
 	objects: string[];
+	/** The Worker's clock, in seconds. */
+	now: number;
 	/** Every request in the order it arrived; status 0 while it is held or being served. */
 	seen: { method: string; path: string; status: number }[];
 }
@@ -28,17 +32,25 @@ globalThis.fetch = (input, init) =>
 	realFetch(input === "https://gitlab.com/oauth/discovery/keys" ? keysUrl : input, init);
 
 let seen: Told["seen"] = [];
-let plan: Pick<Ask, "hold" | "count"> = {};
+let plan: Pick<Ask, "hold" | "count" | "ahead"> = {};
+
+const RealDate = Date;
+const ahead = () => RealDate.now() + (plan.ahead ?? 0) * 1000;
+globalThis.Date = new Proxy(RealDate, {
+	construct: (target, args) => Reflect.construct(target, args.length ? args : [ahead()]),
+	get: (target, name) => (name === "now" ? ahead : Reflect.get(target, name)),
+});
 
 async function tell(ask: Ask, db: D1Database, bucket: R2Bucket): Promise<Told> {
 	if (ask.forget) seen = [];
-	const { hold, count } = ask.forget ? ask : { ...plan, ...ask };
-	plan = { hold, count };
+	const { hold, count, ahead } = ask.forget ? ask : { ...plan, ...ask };
+	plan = { hold, count, ahead };
 	for (const [key, body] of Object.entries(ask.objects ?? {})) {
 		await (body === null ? bucket.delete(key) : bucket.put(key, body));
 	}
 	const { results: rows } = await db.prepare(ask.sql ?? "SELECT 1").all();
-	return { rows, objects: (await bucket.list()).objects.map(({ key }) => key), seen };
+	const objects = (await bucket.list()).objects.map(({ key }) => key);
+	return { rows, objects, now: Date.now() / 1000, seen };
 }
 
 export default {
