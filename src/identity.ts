@@ -6,6 +6,8 @@ const GITLAB = "https://gitlab.com";
 const WRITE_NEEDS = ["project_id", "ref_path", "ref_type", "ref_protected", "pipeline_source"];
 const KEYS_MAX_AGE = 3600_000;
 const KEYS_PAUSE = 10_000;
+const KEYS_TIMEOUT = 5000;
+const KEYS_AT_ONCE = 4;
 
 /** A CI job gets `access` when its ID token has every one of `claims`. */
 export interface CiRule {
@@ -55,15 +57,19 @@ async function identifyJob(token: string, rules: CiRule[], audience: string | nu
 }
 
 /** What is wrong with a rule. A mistake must never make a rule wider. */
-function mistake({ issuer, claims, access }: CiRule): string | undefined {
+function mistake({ issuer, claims, access, ...rest }: CiRule): string | undefined {
+	const [unknown] = Object.keys(rest);
+	if (unknown) return `ci_rules: a rule has only issuer, claims and access, not ${unknown}`;
 	if (issuer !== GITLAB) return `ci_rules: issuer must be ${GITLAB}`;
 	if (access !== "read" && access !== "write") return "ci_rules: access must be read or write";
-	const values = Object.values(claims ?? {});
-	if (!values.length || values.some((value) => typeof value !== "string")) {
-		return "ci_rules: claims must name at least one claim, each with a string";
+	// Anyone on gitlab.com can get a token for our audience, so every rule must name its project.
+	const needs = access === "write" ? WRITE_NEEDS : ["project_id"];
+	const missing = needs.find((name) => !Object.hasOwn(claims ?? {}, name));
+	if (missing) return `ci_rules: a ${access} rule needs the claim ${missing}`;
+	if (Object.values(claims).some((value) => typeof value !== "string")) return "ci_rules: each claim must be a string";
+	if (access === "write" && (claims.ref_type !== "branch" || claims.ref_protected !== "true")) {
+		return 'ci_rules: a write rule needs ref_type "branch" and ref_protected "true"';
 	}
-	const missing = access === "write" && WRITE_NEEDS.find((name) => !Object.hasOwn(claims, name));
-	return missing ? `ci_rules: a write rule needs the claim ${missing}` : undefined;
 }
 
 async function verify(token: string): Promise<JWTPayload | null> {
@@ -79,6 +85,8 @@ async function verify(token: string): Promise<JWTPayload | null> {
 let keys: JWTVerifyGetKey | undefined;
 let fetched = 0;
 let tried = 0;
+/** The fetches under way. */
+let asking: { since: number }[] = [];
 
 /** The key that signed a token: from memory, or fetched if ours are old or lack it. */
 const gitlabKey: JWTVerifyGetKey = async (header, token) => {
@@ -96,11 +104,17 @@ const gitlabKey: JWTVerifyGetKey = async (header, token) => {
 
 /** Pauses between tries, so that wrong tokens cannot make us ask each time. Old keys stay if GitLab is down. */
 async function fetchKeys(): Promise<void> {
-	if (Date.now() - tried < KEYS_PAUSE) return;
-	// Without keys, jobs that arrive together each ask: a Worker's requests cannot wait for one another's fetch.
-	if (keys) tried = Date.now();
+	const now = Date.now();
+	if (now - tried < KEYS_PAUSE) return;
+	// Without keys, a few requests may ask at once: in a Worker they cannot wait for one another's fetch.
+	if (keys) tried = now;
+	// By age, since a request that is cut off never takes its own entry out.
+	asking = asking.filter(({ since }) => now - since < KEYS_TIMEOUT);
+	if (asking.length >= KEYS_AT_ONCE) return;
+	const mine = { since: now };
+	asking.push(mine);
 	try {
-		const init: RequestInit = { redirect: "manual", signal: AbortSignal.timeout(5000) };
+		const init: RequestInit = { redirect: "manual", signal: AbortSignal.timeout(KEYS_TIMEOUT) };
 		const response = await fetch(`${GITLAB}/oauth/discovery/keys`, init);
 		if (!response.ok) throw new Error(`status ${response.status}`);
 		keys = createLocalJWKSet(await response.json());
@@ -109,6 +123,7 @@ async function fetchKeys(): Promise<void> {
 		console.error(JSON.stringify({ kind: "keys", error: String(error) }));
 	}
 	tried = Date.now();
+	asking = asking.filter((one) => one !== mine);
 }
 
 /** The password of a Basic header. Bazel sends base64 for netrc, and base64url for a login in the URL. */

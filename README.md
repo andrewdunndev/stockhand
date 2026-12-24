@@ -40,8 +40,8 @@ A person's `~/.netrc`, with mode 600. Such a token can never write:
 machine cache.example.com login ann password <token>
 ```
 
-The GitLab job on main. It stores no secret; its ID token ends with `timeout:`, or
-after 5 minutes without one, and the rest of the build then runs uncached:
+The GitLab job on main. It stores no secret; its ID token lasts as long as the job's
+`timeout:`, or the project's job timeout without one, so set it short:
 
 ```yaml
 build:
@@ -58,8 +58,9 @@ build:
 Limits:
 
 - Files over 100 MB are not cached; the upload is a warning.
-- Keep `--remote_download_outputs=all`. With it a file missing from the cache is a
-  warning and the action runs locally; with Bazel's default it can fail the build.
+- Keep `--remote_download_outputs=all`. With it, when a file is missing from the
+  cache, the action runs locally without a word, and other cache errors only warn.
+  With Bazel's default a missing file can fail the build.
 - Pin the C toolchain. Bazel does not see a different system linker at the same path.
 - Build releases with `--remote_accept_cached=false`: whoever can run code in main's
   job can put any output into the cache.

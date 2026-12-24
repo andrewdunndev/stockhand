@@ -132,6 +132,8 @@ describe("a CI job's ID token", () => {
 	const rs512 = async () => token({}, { alg: "RS512" }, await importPKCS8(await exportPKCS8(pair.privateKey), "RS512"));
 	it.each<[string, () => string | Promise<string>]>([
 		["another project", () => token({ project_id: "43" })],
+		["a project_id that is a number", () => token({ project_id: 42 })],
+		["a project_id that is a list", () => token({ project_id: ["42"] })],
 		["a fork's merge request from its main", () => token({ project_id: "43", pipeline_source: "merge_request_event" })],
 		["another cache project's audience", () => token({ aud: "https://cache.test/two" })],
 		["a second audience", () => token({ aud: ["https://cache.test/one", "https://other.test"] })],
@@ -181,6 +183,10 @@ describe("ci_rules", () => {
 			`a write rule without ${name}`,
 			{ ...write, claims: without(name) },
 		]),
+		["a read rule without project_id", { ...read, claims: { ref_protected: "true" } }],
+		["a key it does not know", { ...read, ref_path: "refs/heads/main" }],
+		["a write rule for unprotected refs", { ...write, claims: { ...MAIN, ref_protected: "false" } }],
+		["a write rule for tags", { ...write, claims: { ...MAIN, ref_type: "tag" } }],
 		["a claim that is not a string", { ...read, claims: { project_id: 42 } }],
 		["no claims", { ...read, claims: {} }],
 		["another issuer", { ...read, issuer: "https://gitlab.example.com" }],
@@ -231,6 +237,35 @@ describe("GitLab's keys", () => {
 		expect(await get("wrong")).toBe(401);
 		keys.mockImplementation(async () => Response.json({ keys: [jwk] }));
 		later(11);
+		expect(await put(await token())).toBe(200);
+	});
+
+	it("asks at most 4 times at once, however many forged tokens come, and then lets a job in", async () => {
+		let fail = () => {};
+		const down = new Promise<Response>((_, reject) => {
+			fail = () => reject(new Error("down"));
+		});
+		keys.mockImplementation(() => down);
+		const forged = await token({}, {}, stranger.privateKey);
+		const answers = Array.from({ length: 50 }, () => put(forged));
+		await vi.waitFor(() => expect(keys).toHaveBeenCalled());
+		// Long enough for all 50 to have got as far as the first.
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		fail();
+		expect(new Set(await Promise.all(answers))).toEqual(new Set([503]));
+		expect(keys).toHaveBeenCalledTimes(4);
+		keys.mockImplementation(async () => Response.json({ keys: [jwk] }));
+		later(11);
+		expect(await put(forged)).toBe(401);
+		expect(await put(await token())).toBe(200);
+	});
+
+	it("asks again when 4 fetches were cut off and never ended", async () => {
+		keys.mockImplementation(() => new Promise(() => {}));
+		for (let i = 0; i < 4; i++) void put(await token());
+		await vi.waitFor(() => expect(keys).toHaveBeenCalledTimes(4));
+		keys.mockImplementation(async () => Response.json({ keys: [jwk] }));
+		later(6);
 		expect(await put(await token())).toBe(200);
 	});
 
