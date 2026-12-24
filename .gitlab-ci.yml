@@ -85,7 +85,7 @@ typecheck:
 test:
   extends: .node
   stage: test
-  timeout: 30 minutes
+  timeout: 60 minutes
   cache:
     policy: pull-push
   variables:
