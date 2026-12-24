@@ -42,6 +42,8 @@ beforeEach(async () => {
 	config = { readers: [{ name: "ann", sha256: await sha256(text("ann's token")) }] };
 	const two: Config = { readers: [{ name: "bob", sha256: await sha256(text("bob's token")) }] };
 	env = { ...stores, PROJECT_ONE: config, PROJECT_TWO: two };
+	// Nothing is counted by chance, only what a test asks for.
+	vi.spyOn(Math, "random").mockReturnValue(0.9999);
 	log = vi.spyOn(console, "log").mockImplementation(() => {});
 	errors = vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -721,11 +723,13 @@ describe("the limits of a month and of a day", () => {
 	])("stops everything that writes when %s are used up", async (_, use, reason) => {
 		const [old, now] = [await store(small("old")), await store(large("now"))];
 		await put(`ac/${ACTION}`, actionResult([old]));
-		await put(`ac/${OTHER}`, actionResult([now]));
+		const alone = await store(large("alone"));
+		await ask(`one/ac/${OTHER}`, as("ann"), actionResult([now]));
 		await age("files", old, 5);
 		await age("results", ACTION, 5);
 		await use();
-		const before = [await lines("files"), await lines("results"), await state()];
+		const all = async () => [await lines("files"), await lines("results"), await lines("disagreements"), await state()];
+		const before = await all();
 		const [small2, large2] = [small("new"), large("new")];
 		const refused = [
 			await ask(`one/cas/${old}`, bob, small("old")),
@@ -748,11 +752,27 @@ describe("the limits of a month and of a day", () => {
 			expect((await ask(`one/${path}`, bob)).status).toBe(200);
 		}
 		expect((await ask(`one/cas/${now}`, bob, large("now"))).status).toBe(200);
-		expect((await ask(`one/ac/${OTHER}`, bob, actionResult([now]))).status).toBe(200);
+		for (const files of [[now], [old]]) {
+			expect((await ask(`one/ac/${OTHER}`, bob, actionResult(files))).status).toBe(200);
+		}
 		// A lost object's row stays, and that ends too.
 		await bucket.delete(await keys());
-		expect((await ask(`one/cas/${now}`, bob)).status).toBe(404);
-		expect([await lines("files"), await lines("results"), await state()]).toEqual(before);
+		for (const lost of [now, alone]) expect((await ask(`one/cas/${lost}`, bob)).status).toBe(404);
+		expect(await all()).toEqual(before);
+	});
+
+	it("keeps a lost object's row when midnight opens the limit only after its results had to stay", async () => {
+		const file = await store(large("lost"));
+		await put(`ac/${ACTION}`, actionResult([file]));
+		await bucket.delete(await keys());
+		await day("*", "rows", 200);
+		env.DB_ONE = {
+			prepare: (sql: string) =>
+				db.prepare(sql.startsWith("DELETE FROM files") ? sql.replaceAll("unixepoch()", "(unixepoch() + 86400)") : sql),
+			batch: (statements: D1PreparedStatement[]) => db.batch(statements),
+		};
+		expect((await get(`cas/${file}`)).status).toBe(404);
+		expect([await hashes("results"), await hashes("files")]).toEqual([[ACTION], [file]]);
 	});
 
 	it("still lets the hourly run delete, and opens on another day", async () => {

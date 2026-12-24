@@ -5,6 +5,8 @@ import { mutate } from "./test/mutations.ts";
 const migrations = await readD1Migrations("./migrations");
 
 export default defineConfig({
+	// The cache does not know that PROBE changes the source.
+	test: { fsModuleCache: !process.env.PROBE },
 	plugins: [
 		mutate(),
 		cloudflareTest({

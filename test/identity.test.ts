@@ -63,6 +63,8 @@ beforeEach(async () => {
 	env = { ...stores, HOST: "cache.test", PROJECT_ONE: config, PROJECT_TWO: config };
 	keys = vi.fn<typeof fetch>(async () => Response.json({ keys: [jwk] }));
 	vi.stubGlobal("fetch", keys);
+	// Nothing is counted by chance, only what a test asks for.
+	vi.spyOn(Math, "random").mockReturnValue(0.9999);
 	log = vi.spyOn(console, "log").mockImplementation(() => {});
 	errors = vi.spyOn(console, "error").mockImplementation(() => {});
 	// A new copy has no keys in memory.

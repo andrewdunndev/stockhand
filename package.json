@@ -1,6 +1,6 @@
 {
 	"name": "stockhand",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "A Bazel remote cache on Cloudflare Workers.",
 	"repository": {
 		"type": "git",
@@ -13,7 +13,7 @@
 		"check": "npm run lint && npm run typecheck && npm test",
 		"lint": "biome check",
 		"typecheck": "wrangler types && tsc",
-		"test": "vitest run"
+		"test": "vitest run && node test/probe.ts"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.12",
