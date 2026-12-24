@@ -9,8 +9,11 @@ export class Malformed extends Error {}
 
 const HASH = /^[0-9a-f]{64}$/;
 
-/** Every length-delimited field of a message, in order. Throws `Malformed` if it is not a message. */
-function* fields(message: Uint8Array): Generator<[field: number, value: Uint8Array]> {
+const BYTES = 2;
+const VARINT = 0;
+
+/** Every field of one wire type, in order. Throws `Malformed` if it is not a message. */
+function* fields(message: Uint8Array, wanted = BYTES): Generator<[field: number, value: Uint8Array]> {
 	let at = 0;
 	const take = (length: number) => {
 		if (at + length > message.length) throw new Malformed("the message ends early");
@@ -30,10 +33,15 @@ function* fields(message: Uint8Array): Generator<[field: number, value: Uint8Arr
 		const tag = varint();
 		const field = Math.floor(tag / 8);
 		if (field === 0) throw new Malformed("field 0 does not exist");
-		if (tag % 8 === 0) varint();
-		else if (tag % 8 === 1) take(8);
-		else if (tag % 8 === 2) yield [field, take(varint())];
-		else if (tag % 8 === 5) take(4);
+		const start = at;
+		if (tag % 8 === VARINT) {
+			varint();
+			if (wanted === VARINT) yield [field, message.subarray(start, at)];
+		} else if (tag % 8 === 1) take(8);
+		else if (tag % 8 === BYTES) {
+			const value = take(varint());
+			if (wanted === BYTES) yield [field, value];
+		} else if (tag % 8 === 5) take(4);
 		else throw new Malformed("unknown wire type");
 	}
 }
@@ -41,7 +49,7 @@ function* fields(message: Uint8Array): Generator<[field: number, value: Uint8Arr
 /** Digest: hash = 1. */
 function hashOf(digest: Uint8Array): string {
 	let hash = "";
-	for (const [field, value] of fields(digest)) if (field === 1) hash = new TextDecoder().decode(value);
+	for (const [field, value] of fields(digest)) if (field === 1) hash = text(value);
 	if (!HASH.test(hash)) throw new Malformed("a digest has no SHA-256");
 	return hash;
 }
@@ -54,16 +62,75 @@ function digestIn(entry: Uint8Array, digestField: number): string[] {
 	return hashes;
 }
 
-/** ActionResult: output_files = 2 (digest = 2), output_directories = 3 (tree_digest = 3), stdout_digest = 6, stderr_digest = 8. */
-export function readResult(message: Uint8Array): { files: string[]; trees: string[] } {
+const text = (value: Uint8Array) => new TextDecoder().decode(value);
+
+/** The last value of a number field, or 0. An int32 below zero has 10 bytes, of which the first 5 hold it. */
+function int32(message: Uint8Array, field: number): number {
+	let found = 0;
+	for (const [number, bytes] of fields(message, VARINT)) {
+		if (number === field) found = bytes.slice(0, 5).reduce((sum, byte, i) => sum | ((byte & 127) << (7 * i)), 0);
+	}
+	return found;
+}
+
+export interface Result {
+	files: string[];
+	trees: string[];
+	paths: string[];
+	/** One line for each thing that another run of the action must repeat. */
+	outputs: string[];
+}
+
+/**
+ * ActionResult: output_files = 2 (path = 1, digest = 2, is_executable = 4), output_directories = 3 (path = 1,
+ * tree_digest = 3), exit_code = 4, stdout_digest = 6, stderr_digest = 8. Symlinks (path = 1, target = 2) stand in
+ * output_file_symlinks = 10, output_directory_symlinks = 11 and output_symlinks = 12, and may stand in two of them.
+ */
+export function readResult(message: Uint8Array): Result {
 	const files: string[] = [];
 	const trees: string[] = [];
+	const paths = new Set<string>();
+	const outputs = new Set([`exit code ${int32(message, 4)}`]);
+	const output = (entry: Uint8Array, what: string) => {
+		let path = "";
+		for (const [field, value] of fields(entry)) if (field === 1) path = text(value);
+		paths.add(path);
+		outputs.add(`${path}: ${what}`);
+	};
 	for (const [field, value] of fields(message)) {
-		if (field === 2) files.push(...digestIn(value, 2));
-		else if (field === 3) trees.push(...digestIn(value, 3));
-		else if (field === 6 || field === 8) files.push(hashOf(value));
+		if (field === 2) {
+			const hashes = digestIn(value, 2);
+			files.push(...hashes);
+			output(value, `${int32(value, 4) ? "executable" : "file"} ${hashes}`);
+		} else if (field === 3) {
+			const hashes = digestIn(value, 3);
+			trees.push(...hashes);
+			output(value, `directory ${hashes}`);
+		} else if (field === 6 || field === 8) files.push(hashOf(value));
+		else if (field >= 10 && field <= 12) {
+			let target = "";
+			for (const [inner, bytes] of fields(value)) if (inner === 2) target = text(bytes);
+			output(value, `symlink to ${target}`);
+		}
 	}
-	return { files, trees };
+	return { files, trees, paths: [...paths].sort(), outputs: [...outputs] };
+}
+
+/** Lines that only one of two results has, each with whose it is: as JSON of at most 4 KB, or null if there are none. */
+export function difference(first: Result, later: Result): string | null {
+	const only = (one: Result, other: Result, whose: string) => {
+		const others = new Set(other.outputs);
+		return one.outputs.filter((line) => !others.has(line)).map((line) => [line.slice(0, 500), whose]);
+	};
+	const lines = [...only(first, later, "first"), ...only(later, first, "later")].sort();
+	if (!lines.length) return null;
+	let json = "";
+	for (let count = 1; count <= lines.length; count++) {
+		const more = JSON.stringify(lines.slice(0, count));
+		if (new TextEncoder().encode(more).length > 4096) break;
+		json = more;
+	}
+	return json;
 }
 
 /** Tree: root = 1, children = 2, both Directory: files = 1 (digest = 2). */

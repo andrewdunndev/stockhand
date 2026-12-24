@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Malformed, readResult, readTree } from "../src/result";
+import { difference, Malformed, readResult, readTree } from "../src/result";
+import { actionResult, field, join } from "./messages";
 
 // Written by Google's protobuf library from the published Remote Execution API schema,
 // with every kind of field set, a negative exit code and inline contents among them.
@@ -11,9 +12,23 @@ const TREE =
 const bytes = (base64: string) => Uint8Array.fromBase64(base64);
 const of = (...digits: string[]) => digits.map((digit) => digit.repeat(64));
 
+const PATHS = ["out/dir", "out/x", "out/y", "s"];
+const OUTPUTS = [
+	"exit code -1",
+	`out/x: executable ${of("1")}`,
+	`out/y: file ${of("2")}`,
+	`out/dir: directory ${of("3")}`,
+	"s: symlink to x",
+];
+
 describe("parser", () => {
 	it("finds outputs, trees, stdout and stderr in an ActionResult", () => {
-		expect(readResult(bytes(RESULT))).toEqual({ files: of("1", "2", "4", "5"), trees: of("3") });
+		expect(readResult(bytes(RESULT))).toEqual({
+			files: of("1", "2", "4", "5"),
+			trees: of("3"),
+			paths: PATHS,
+			outputs: OUTPUTS,
+		});
 	});
 
 	it("finds the files of a Tree's root and children, and not the child directories", () => {
@@ -21,7 +36,7 @@ describe("parser", () => {
 	});
 
 	it("takes an action without outputs", () => {
-		expect(readResult(new Uint8Array())).toEqual({ files: [], trees: [] });
+		expect(readResult(new Uint8Array())).toEqual({ files: [], trees: [], paths: [], outputs: ["exit code 0"] });
 	});
 
 	it("refuses a message cut anywhere but between two fields", () => {
@@ -48,5 +63,57 @@ describe("parser", () => {
 		["a number without an end", new Array(11).fill(0xff)],
 	])("refuses %s", (_, message) => {
 		expect(() => readResult(new Uint8Array(message))).toThrow(Malformed);
+	});
+});
+
+describe("the difference between two results", () => {
+	const text = (value: string) => new TextEncoder().encode(value);
+	const between = (first: Uint8Array, later: Uint8Array) => {
+		const json = difference(readResult(first), readResult(later));
+		return json && JSON.parse(json);
+	};
+	const [a, b] = of("a", "b");
+	const plain = actionResult([a], [b]);
+	const link = (number: number, target: string) => field(number, field(1, text("ln")), field(2, text(target)));
+
+	it("is none for another time, worker, stdout, stderr or place of a symlink", () => {
+		const other = join(actionResult([a], [b], "stdout"), field(7, text("stderr")), field(9, field(1, text("worker"))));
+		expect(between(plain, other)).toBeNull();
+		expect(between(plain, join(plain, field(6, field(1, text(a))), field(8, field(1, text(b)))))).toBeNull();
+		expect(between(link(10, "x"), join(link(10, "x"), link(12, "x")))).toBeNull();
+	});
+
+	it.each([
+		["a file's bytes", actionResult([a]), actionResult([b]), [`out: file ${a}`, `out: file ${b}`]],
+		["a directory", actionResult([], [a]), actionResult([], [b]), [`dir: directory ${a}`, `dir: directory ${b}`]],
+		["a symlink", link(12, "x"), link(12, "y"), ["ln: symlink to x", "ln: symlink to y"]],
+		["the exit code", new Uint8Array(), new Uint8Array([0x20, 1]), ["exit code 0", "exit code 1"]],
+	])("names %s", (_, first, later, [was, is]) => {
+		expect(between(first, later)).toEqual([
+			[was, "first"],
+			[is, "later"],
+		]);
+	});
+
+	it("names the executable bit, and a file that only one has", () => {
+		const file = (...more: Uint8Array[]) => field(2, field(1, text("out")), field(2, field(1, text(a))), ...more);
+		const told = [
+			[`out: executable ${a}`, "later"],
+			[`out: file ${a}`, "first"],
+		];
+		expect(between(file(), file(new Uint8Array([0x20, 1])))).toEqual(told);
+		expect(between(new Uint8Array(), file())).toEqual([[`out: file ${a}`, "later"]]);
+		// The same path twice must not hide one of them.
+		expect(between(file(), join(actionResult([b]), file()))).toEqual([[`out: file ${b}`, "later"]]);
+	});
+
+	it("is at most 4 KB, and never empty", () => {
+		const long = field(12, field(1, text("\u0001".repeat(9000))), field(2, text("x")));
+		const many = Array.from({ length: 200 }, (_, i) => field(12, field(1, text(`path/${i}`)), field(2, text("x"))));
+		for (const later of [long, join(...many)]) {
+			const json = difference(readResult(new Uint8Array()), readResult(later)) ?? "";
+			expect(new TextEncoder().encode(json).length).toBeLessThanOrEqual(4096);
+			expect(JSON.parse(json).length).toBeGreaterThan(0);
+		}
 	});
 });
