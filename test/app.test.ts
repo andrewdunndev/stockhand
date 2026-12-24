@@ -293,8 +293,22 @@ describe("results", () => {
 			.run();
 		const files = await hashes("files");
 		expect((await put(`ac/${ACTION}`, actionResult(files.slice(1)))).status).toBe(200);
-		expect((await put(`ac/${ACTION}`, actionResult(files))).status).toBe(413);
-		expect((await put(`ac/${ACTION}`, new Uint8Array(1024 * 1024 + 1))).status).toBe(413);
+		const many = await put(`ac/${ACTION}`, actionResult(files));
+		expect([many.status, await many.text()]).toEqual([413, expect.stringMatching(/ 10000 files, .*no-remote-cache-/)]);
+	});
+
+	it("says which size is too large", async () => {
+		const long = await put(`ac/${ACTION}`, new Uint8Array(1024 * 1024 + 1));
+		expect([long.status, await long.text()]).toEqual([
+			413,
+			expect.stringMatching(/result .* 1 MiB, .*no-remote-cache-/),
+		]);
+		const dir = await store(new Uint8Array(16 * 1024 * 1024 + 1));
+		const wide = await put(`ac/${ACTION}`, actionResult([], [dir]));
+		expect([wide.status, await wide.text()]).toEqual([
+			413,
+			expect.stringMatching(/directory .* 16 MiB, .*no-remote-cache-/),
+		]);
 	});
 
 	it("writes a use down once a day, and then for the files too", async () => {

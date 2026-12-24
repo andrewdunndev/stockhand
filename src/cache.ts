@@ -29,8 +29,17 @@ const ROW = 500; // what a row costs D1 besides its bytes
 const PAGE = 1000; // rows per delete; also the most keys R2 deletes in one call
 const D1_CAP = 1.5e9;
 const MAX_FILES = 10_000;
-const MAX_TREE = 16 * 1024 * 1024;
-export const MAX_RESULT = 1024 * 1024;
+const MIB = 1024 * 1024;
+const MAX_TREE = 16 * MIB;
+export const MAX_RESULT = MIB;
+
+const tooLarge = (what: string): Answer => ({
+	status: 413,
+	outcome: `${what}, tag the action no-remote-cache-upload`,
+});
+export const LONG_RESULT = tooLarge(`a result may have at most ${MAX_RESULT / MIB} MiB`);
+const MANY_FILES = tooLarge(`a result may name at most ${MAX_FILES} files`);
+const LARGE_TREE = tooLarge(`the listing of an output directory may have at most ${MAX_TREE / MIB} MiB`);
 
 // The empty file. Bazel never sends it and never asks for it.
 const EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -64,7 +73,7 @@ export async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 	return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
 }
 
-/** The row of `state`, which every query on that table must find. */
+/** The one row of `state`. */
 function only<T>(row: T | null | undefined): T {
 	if (!row) throw new Error("the state table has no row, run INSERT INTO state DEFAULT VALUES");
 	return row;
@@ -168,22 +177,21 @@ const TOUCH_FILES = `UPDATE files SET used = (SELECT used FROM results WHERE has
 
 export async function putResult(p: Project, hash: string, body: Uint8Array): Promise<Answer> {
 	const missing: Answer = { status: 409, outcome: "a file this result names is not stored, upload the files first" };
-	const tooLarge: Answer = { status: 413, outcome: "the result names too many files, or too large a tree" };
 	let named: Set<string>;
 	try {
 		const { files, trees } = readResult(body);
 		named = new Set([...files, ...trees]);
 		named.delete(EMPTY);
-		if (named.size > MAX_FILES) return tooLarge;
+		if (named.size > MAX_FILES) return MANY_FILES;
 		for (const tree of new Set(trees)) {
 			if (tree === EMPTY) continue;
 			const file = await getFile(p, tree, p.maxRequests);
 			if (file === SPENT) return SPENT;
 			if (!file.body) return missing;
-			if ((file.bytes ?? 0) > MAX_TREE) return tooLarge;
+			if ((file.bytes ?? 0) > MAX_TREE) return LARGE_TREE;
 			for (const inner of readTree(await new Response(file.body).bytes())) named.add(inner);
 			named.delete(EMPTY);
-			if (named.size > MAX_FILES) return tooLarge;
+			if (named.size > MAX_FILES) return MANY_FILES;
 		}
 	} catch (error) {
 		if (error instanceof Malformed) return { status: 400, outcome: `not an ActionResult: ${error.message}` };

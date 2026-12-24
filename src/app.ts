@@ -5,6 +5,7 @@ import {
 	countRequests,
 	getFile,
 	getResult,
+	LONG_RESULT,
 	MAX_RESULT,
 	maintain,
 	type Project,
@@ -128,7 +129,7 @@ async function route(request: Request, env: Env, identify: Identify, sampled: bo
 	const size = Number(length);
 	line.bytes = size;
 	if (kind === "cas") return putFile(project, hash, size, request.body);
-	if (size > MAX_RESULT) return { status: 413, outcome: `a result may have ${MAX_RESULT} bytes` };
+	if (size > MAX_RESULT) return LONG_RESULT;
 	return putResult(project, hash, await request.bytes());
 }
 
