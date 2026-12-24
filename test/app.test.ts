@@ -155,8 +155,14 @@ describe("routes", () => {
 		env = { PROJECT_MY_APP: config, DB_MY_APP: stores.DB_TWO, BUCKET_MY_APP: stores.BUCKET_TWO };
 		expect((await ship(`/my-app/cas/${ACTION}`, { headers: basic("ann's token") })).status).toBe(404);
 		delete env.BUCKET_MY_APP;
-		expect((await ship(`/my-app/cas/${ACTION}`, { headers: basic("ann's token") })).status).toBe(503);
-		expect(log.mock.lastCall?.[0]).toContain("BUCKET_MY_APP");
+		log.mockClear();
+		const failed = await ship(`/my-app/cas/${ACTION}`, { headers: basic("ann's token") });
+		expect([failed.status, await failed.text()]).toEqual([
+			503,
+			"the cache failed on this request, the reason is in the Worker's log\n",
+		]);
+		expect(errors.mock.lastCall?.[0]).toContain("BUCKET_MY_APP");
+		expect(log).not.toHaveBeenCalled();
 	});
 
 	it.each([
@@ -166,10 +172,8 @@ describe("routes", () => {
 	])("turns /healthz red and says why in the log for %s = %j", async (variable, value, reason) => {
 		env = { ...env, [variable]: value, DB_MY_APP: stores.DB_TWO, BUCKET_MY_APP: stores.BUCKET_TWO };
 		await tick(env);
-		expect(errors).toHaveBeenCalledTimes(1);
-		expect(errors.mock.lastCall?.[0]).toContain(reason);
 		expect((await ship("/healthz")).status).toBe(503);
-		expect([...log.mock.calls, ...errors.mock.calls].at(-1)?.[0]).toContain(reason);
+		expect(errors.mock.calls.flat()).toEqual([expect.stringContaining(reason), expect.stringContaining(reason)]);
 	});
 
 	it("keeps /healthz green when a project is added, and red if its timer does not run for 3 hours", async () => {
@@ -186,9 +190,8 @@ describe("routes", () => {
 		expect((await ship("/healthz")).status).toBe(503);
 		expect((await put(`cas/${await sha256(small("a"))}`, small("a"))).status).toBe(503);
 		expect((await put(`ac/${ACTION}`, actionResult([]))).status).toBe(503);
-		const lines = [...log.mock.calls, ...errors.mock.calls].flat().map(String);
-		const repair = "run INSERT INTO state DEFAULT VALUES";
-		expect(lines.filter((line) => line.includes(repair))).toHaveLength(4);
+		const repair = expect.stringContaining("run INSERT INTO state DEFAULT VALUES");
+		expect(errors.mock.calls.flat()).toEqual([repair, repair, repair, repair]);
 	});
 
 	it("answers /healthz with the version, and red until every timer has run", async () => {

@@ -77,13 +77,15 @@ async function respond(request: Request, env: Env, identify: Identify, sampled: 
 		answer = await route(request, env, identify, sampled, line);
 	} catch (error) {
 		line.error = String(error);
-		answer = { status: 503, outcome: "the cache could not reach its storage or GitLab's keys, try again later" };
+		answer = { status: 503, outcome: "the cache failed on this request, the reason is in the Worker's log" };
 	}
 	const { body, ...rest } = answer;
 	// What a flood is made of: strangers, and a project over its requests. A line for each would cost more than the refusal.
 	const flood = answer === SPENT || (!line.who && answer.status < 500);
 	if (!flood || sampled) {
-		console.log(JSON.stringify({ ...line, ...rest, ...(flood && { sampled: SAMPLE }), ms: Date.now() - start }));
+		const text = JSON.stringify({ ...line, ...rest, ...(flood && { sampled: SAMPLE }), ms: Date.now() - start });
+		if (line.error) console.error(text);
+		else console.log(text);
 	}
 	const headers = new Headers({ "Cache-Control": "private, no-store" });
 	if (answer.status === 401) headers.set("WWW-Authenticate", 'Basic realm="stockhand"');
