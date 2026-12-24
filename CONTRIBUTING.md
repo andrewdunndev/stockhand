@@ -16,7 +16,7 @@ npm test            # vitest, inside the Workers runtime
 ```
 
 Run `npm run check` (all three) before opening a merge request. CI runs the race test for
-longer; to do the same here:
+longer. This is the size of a merge request; on main CI uses `RACE_SEEDS=500`:
 
 ```
 RACE_SEEDS=100 RACE_STEPS=2000 npm test

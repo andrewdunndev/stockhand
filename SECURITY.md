@@ -4,7 +4,7 @@
 
 Email **andrew@dunn.dev** with the subject line `[SECURITY] stockhand`. Include:
 
-- The version affected (commit SHA).
+- The version affected (the `version` in `/healthz`, or the commit SHA).
 - A description of the issue and its impact.
 - Steps to reproduce, where applicable.
 - Whether you intend to disclose publicly, and any timeline you prefer.
