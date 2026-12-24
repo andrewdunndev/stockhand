@@ -284,7 +284,7 @@ async function build(
 	);
 	const hits = spawns.filter((one) => one.runner === "remote cache hit").length;
 	const warnings = [...output.matchAll(/^WARNING: .*(?:\n+[a-z].*)*/gm)]
-		.map(([text]) => text.replace(/\n+/g, ": "))
+		.map(([text]) => text.replace(/:?\n+/g, ": "))
 		.filter((text) => !text.includes("transmitted in plaintext"));
 	const seen = alive() ? (await ask({})).seen : [];
 	const statuses = Object.entries(
@@ -336,7 +336,7 @@ const READ_ONLY = "403 Forbidden: this token may only read";
  * also come as lists, which must name that reason only. `listed`: there it is in such lists and nowhere else.
  */
 function says(one: Build, reason: string, { more = [] as string[], listed = false } = {}) {
-	const isList = (text: string) => /^WARNING: Remote Cache: (\d+|Multiple) errors during bulk transfer: /.test(text);
+	const isList = (text: string) => /^WARNING: Remote Cache: (\d+|Multiple) errors during bulk transfer:/.test(text);
 	const lists = one.warnings.filter(isList);
 	for (const list of lists) {
 		want(list.includes(reason), `the list gives the reason: ${list}`);
@@ -344,7 +344,7 @@ function says(one: Build, reason: string, { more = [] as string[], listed = fals
 			reason,
 			CUT_OFF.slice("WARNING: Remote Cache: ".length),
 			/com\.google\.[\w.]+Exception/g,
-		].reduce<string>((text, part) => text.replaceAll(part, ""), list.slice(list.indexOf("transfer: ") + 10));
+		].reduce<string>((text, part) => text.replaceAll(part, ""), list.slice(list.indexOf("transfer:") + 9));
 		want(/^[: ]*$/.test(rest), `the list gives no other reason: ${list}`);
 	}
 	if (listed) want(lists.length > 0, "there is a list of failed transfers");
