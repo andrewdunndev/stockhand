@@ -173,11 +173,14 @@ export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
 	"a name may be in farm and in removed": { file: "config.ts", edits: [["removed.includes(one.member)", "false"]] },
 	"the executable bit is not compared": {
 		file: "result.ts",
-		edits: [['int32(value, 4) ? "executable" : "file"', '"file"']],
+		edits: [['number(value, 4) ? "executable" : "file"', '"file"']],
 	},
+	"the size is not compared": { file: "result.ts", edits: [[/, \$\{size\} bytes/, ""]] },
 	"stdout is compared": {
 		file: "result.ts",
-		edits: [["files.push(hashOf(value));", "{ files.push(hashOf(value)); outputs.add(hashOf(value)); }"]],
+		edits: [
+			["files.push(digestOf(value).hash);", "{ files.push(digestOf(value).hash); outputs.add(digestOf(value).hash); }"],
+		],
 	},
 	"another project is asked for its usage": {
 		file: "app.ts",

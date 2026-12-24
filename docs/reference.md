@@ -95,9 +95,9 @@ in the list, so that you know whose machine built what:
 - An empty list means that nobody may write.
 
 Every result keeps its writer. When another member uploads a result for the same action, stockhand
-compares the two: the paths, contents and executable bits of the files, the directories, the symlinks
-and the exit code. If they are the same, the result is confirmed by that member and is not compared
-again. If not, [the difference is written down](operations.md#when-two-members-disagree). The upload
+compares the two: the paths, hashes, sizes and executable bits of the files, the directories, the
+symlinks and the exit code. If they are the same, the result is confirmed by that member and is not
+compared again. If not, [the difference is written down](operations.md#when-two-members-disagree). The upload
 gets a 200 either way, and the first result stays. Times, the worker's name, stdout and stderr are not
 compared. A result that was stored without a farm has no writer and is not compared.
 

@@ -913,8 +913,8 @@ describe("a farm", () => {
 		expect(new Uint8Array(await (await get(`ac/${ACTION}`)).arrayBuffer())).toEqual(first);
 		const [a, b] = [await sha256(small("a")), await sha256(small("b"))];
 		const differs = [
-			[`out: file ${a}`, "first"],
-			[`out: file ${b}`, "later"],
+			[`out: file ${a}, 0 bytes`, "first"],
+			[`out: file ${b}, 0 bytes`, "later"],
 		].sort();
 		const shape = await sha256(text('["out"]'));
 		expect(await lines("disagreements")).toEqual([

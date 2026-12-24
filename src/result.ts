@@ -24,6 +24,8 @@ function* fields(message: Uint8Array, wanted = BYTES): Generator<[field: number,
 		let value = 0;
 		for (let shift = 0; shift < 70; shift += 7) {
 			const [byte] = take(1);
+			// The tenth byte has room for one bit. Bazel's parser ignores the others.
+			if (shift === 63 && byte !== 1) break;
 			value += (byte & 127) * 2 ** shift;
 			if (byte < 128) return value;
 		}
@@ -31,6 +33,8 @@ function* fields(message: Uint8Array, wanted = BYTES): Generator<[field: number,
 	};
 	while (at < message.length) {
 		const tag = varint();
+		// Bazel's parser would cut it to 32 bits, and see a field that we do not.
+		if (tag > 0xffffffff) throw new Malformed("a tag is too long");
 		const field = Math.floor(tag / 8);
 		if (field === 0) throw new Malformed("field 0 does not exist");
 		const start = at;
@@ -46,29 +50,34 @@ function* fields(message: Uint8Array, wanted = BYTES): Generator<[field: number,
 	}
 }
 
-/** Digest: hash = 1. */
-function hashOf(digest: Uint8Array): string {
+interface Digest {
+	hash: string;
+	size: bigint;
+}
+
+/** Digest: hash = 1, size_bytes = 2. */
+function digestOf(digest: Uint8Array): Digest {
 	let hash = "";
 	for (const [field, value] of fields(digest)) if (field === 1) hash = text(value);
 	if (!HASH.test(hash)) throw new Malformed("a digest has no SHA-256");
-	return hash;
+	return { hash, size: number(digest, 2) };
 }
 
 /** The digest an entry carries. An entry without one names a file nobody could fetch, so it is refused. */
-function digestIn(entry: Uint8Array, digestField: number): string[] {
-	const hashes = [];
-	for (const [field, value] of fields(entry)) if (field === digestField) hashes.push(hashOf(value));
-	if (hashes.length === 0) throw new Malformed("an entry has no digest");
-	return hashes;
+function digestsIn(entry: Uint8Array, digestField: number): Digest[] {
+	const digests = [];
+	for (const [field, value] of fields(entry)) if (field === digestField) digests.push(digestOf(value));
+	if (digests.length === 0) throw new Malformed("an entry has no digest");
+	return digests;
 }
 
 const text = (value: Uint8Array) => new TextDecoder().decode(value);
 
-/** The last value of a number field, or 0. An int32 below zero has 10 bytes, of which the first 5 hold it. */
-function int32(message: Uint8Array, field: number): number {
-	let found = 0;
-	for (const [number, bytes] of fields(message, VARINT)) {
-		if (number === field) found = bytes.slice(0, 5).reduce((sum, byte, i) => sum | ((byte & 127) << (7 * i)), 0);
+/** The last value of a number field, or 0. */
+function number(message: Uint8Array, wanted: number): bigint {
+	let found = 0n;
+	for (const [field, bytes] of fields(message, VARINT)) {
+		if (field === wanted) found = bytes.reduceRight((sum, byte) => sum * 128n + BigInt(byte & 127), 0n);
 	}
 	return found;
 }
@@ -90,7 +99,9 @@ export function readResult(message: Uint8Array): Result {
 	const files: string[] = [];
 	const trees: string[] = [];
 	const paths = new Set<string>();
-	const outputs = new Set([`exit code ${int32(message, 4)}`]);
+	const outputs = new Set([`exit code ${BigInt.asIntN(32, number(message, 4))}`]);
+	// With the size: at 0, Bazel makes an empty file and never looks at the hash.
+	const contents = (digests: Digest[]) => digests.map(({ hash, size }) => `${hash}, ${size} bytes`).join(", ");
 	const output = (entry: Uint8Array, what: string) => {
 		let path = "";
 		for (const [field, value] of fields(entry)) if (field === 1) path = text(value);
@@ -99,14 +110,14 @@ export function readResult(message: Uint8Array): Result {
 	};
 	for (const [field, value] of fields(message)) {
 		if (field === 2) {
-			const hashes = digestIn(value, 2);
-			files.push(...hashes);
-			output(value, `${int32(value, 4) ? "executable" : "file"} ${hashes}`);
+			const digests = digestsIn(value, 2);
+			files.push(...digests.map(({ hash }) => hash));
+			output(value, `${number(value, 4) ? "executable" : "file"} ${contents(digests)}`);
 		} else if (field === 3) {
-			const hashes = digestIn(value, 3);
-			trees.push(...hashes);
-			output(value, `directory ${hashes}`);
-		} else if (field === 6 || field === 8) files.push(hashOf(value));
+			const digests = digestsIn(value, 3);
+			trees.push(...digests.map(({ hash }) => hash));
+			output(value, `directory ${contents(digests)}`);
+		} else if (field === 6 || field === 8) files.push(digestOf(value).hash);
 		else if (field >= 10 && field <= 12) {
 			let target = "";
 			for (const [inner, bytes] of fields(value)) if (inner === 2) target = text(bytes);
@@ -138,7 +149,9 @@ export function readTree(message: Uint8Array): string[] {
 	const files: string[] = [];
 	for (const [field, directory] of fields(message)) {
 		if (field !== 1 && field !== 2) continue;
-		for (const [inner, file] of fields(directory)) if (inner === 1) files.push(...digestIn(file, 2));
+		for (const [inner, file] of fields(directory)) {
+			if (inner === 1) files.push(...digestsIn(file, 2).map(({ hash }) => hash));
+		}
 	}
 	return files;
 }

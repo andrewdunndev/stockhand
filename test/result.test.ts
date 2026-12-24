@@ -15,9 +15,9 @@ const of = (...digits: string[]) => digits.map((digit) => digit.repeat(64));
 const PATHS = ["out/dir", "out/x", "out/y", "s"];
 const OUTPUTS = [
 	"exit code -1",
-	`out/x: executable ${of("1")}`,
-	`out/y: file ${of("2")}`,
-	`out/dir: directory ${of("3")}`,
+	`out/x: executable ${of("1")}, 300 bytes`,
+	`out/y: file ${of("2")}, 300 bytes`,
+	`out/dir: directory ${of("3")}, 300 bytes`,
 	"s: symlink to x",
 ];
 
@@ -61,6 +61,9 @@ describe("parser", () => {
 		["an unknown wire type", [0x0b]],
 		["field 0", [0x02, 0x00]],
 		["a number without an end", new Array(11).fill(0xff)],
+		// Java cuts these: the first to exit_code's tag, the second to 0 or 2^63.
+		["a tag of more than 32 bits", [0xa0, 0x80, 0x80, 0x80, 0x10, 0x01]],
+		["a number of more than 64 bits", [0x20, ...new Array(9).fill(0x80), 0x02]],
 	])("refuses %s", (_, message) => {
 		expect(() => readResult(new Uint8Array(message))).toThrow(Malformed);
 	});
@@ -84,8 +87,13 @@ describe("the difference between two results", () => {
 	});
 
 	it.each([
-		["a file's bytes", actionResult([a]), actionResult([b]), [`out: file ${a}`, `out: file ${b}`]],
-		["a directory", actionResult([], [a]), actionResult([], [b]), [`dir: directory ${a}`, `dir: directory ${b}`]],
+		["a file's bytes", actionResult([a]), actionResult([b]), [`out: file ${a}, 0 bytes`, `out: file ${b}, 0 bytes`]],
+		[
+			"a directory",
+			actionResult([], [a]),
+			actionResult([], [b]),
+			[`dir: directory ${a}, 0 bytes`, `dir: directory ${b}, 0 bytes`],
+		],
 		["a symlink", link(12, "x"), link(12, "y"), ["ln: symlink to x", "ln: symlink to y"]],
 		["the exit code", new Uint8Array(), new Uint8Array([0x20, 1]), ["exit code 0", "exit code 1"]],
 	])("names %s", (_, first, later, [was, is]) => {
@@ -98,13 +106,27 @@ describe("the difference between two results", () => {
 	it("names the executable bit, and a file that only one has", () => {
 		const file = (...more: Uint8Array[]) => field(2, field(1, text("out")), field(2, field(1, text(a))), ...more);
 		const told = [
-			[`out: executable ${a}`, "later"],
-			[`out: file ${a}`, "first"],
+			[`out: executable ${a}, 0 bytes`, "later"],
+			[`out: file ${a}, 0 bytes`, "first"],
 		];
 		expect(between(file(), file(new Uint8Array([0x20, 1])))).toEqual(told);
-		expect(between(new Uint8Array(), file())).toEqual([[`out: file ${a}`, "later"]]);
+		// 2^35 is true for Bazel too.
+		expect(between(file(), file(new Uint8Array([0x20, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01])))).toEqual(told);
+		expect(between(new Uint8Array(), file())).toEqual([[`out: file ${a}, 0 bytes`, "later"]]);
 		// The same path twice must not hide one of them.
-		expect(between(file(), join(actionResult([b]), file()))).toEqual([[`out: file ${b}`, "later"]]);
+		expect(between(file(), join(actionResult([b]), file()))).toEqual([[`out: file ${b}, 0 bytes`, "later"]]);
+	});
+
+	it.each([
+		["file", 2, 2],
+		["directory", 3, 3],
+	])("names the size of a %s", (what, output, digest) => {
+		const of4 = field(output, field(1, text("out")), field(digest, field(1, text(a)), new Uint8Array([0x10, 4])));
+		const of0 = field(output, field(1, text("out")), field(digest, field(1, text(a))));
+		expect(between(of0, of4)).toEqual([
+			[`out: ${what} ${a}, 0 bytes`, "first"],
+			[`out: ${what} ${a}, 4 bytes`, "later"],
+		]);
 	});
 
 	it("is at most 4 KB, and never empty", () => {
