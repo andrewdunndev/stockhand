@@ -6,6 +6,5 @@
 	"workers_dev": false,
 	"preview_urls": false,
 	"triggers": { "crons": ["0 * * * *"] },
-	// The Worker logs its own line per request; Cloudflare's would double the count that is billed.
-	"observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } }
+	"observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": true } }
 }
