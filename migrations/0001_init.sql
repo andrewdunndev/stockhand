@@ -22,11 +22,13 @@ CREATE TABLE results (
 ) WITHOUT ROWID;
 CREATE INDEX results_used ON results (used, db);
 
--- One row. `bytes` and `puts` count R2 only. `swept` is the day of the last full
+-- One row. `bytes` and `puts` count R2 only; `requests` goes up
+-- by 1,000 for one request in 1,000. `swept` is the day of the last full
 -- count and sweep.
 CREATE TABLE state (
   bytes INTEGER NOT NULL DEFAULT 0,
   puts INTEGER NOT NULL DEFAULT 0,
+  requests INTEGER NOT NULL DEFAULT 0,
   month TEXT NOT NULL DEFAULT '',
   full INTEGER NOT NULL DEFAULT 0,
   emptying INTEGER NOT NULL DEFAULT 0,

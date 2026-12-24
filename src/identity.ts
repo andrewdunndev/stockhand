@@ -20,6 +20,7 @@ export interface CiRule {
 export interface Config {
 	max_bytes?: number;
 	max_puts?: number;
+	max_requests?: number;
 	readers?: { name: string; sha256: string }[];
 	ci_rules?: CiRule[];
 }
@@ -42,11 +43,16 @@ export const identify: Identify = async (request, config, audience) => {
 	return config.ci_rules ? identifyJob(token, config.ci_rules, audience) : null;
 };
 
+/** The mistakes already logged: once is enough, and strangers could ask for more. */
+const told = new Set<string>();
+
 /** The only place that may answer "write". */
 async function identifyJob(token: string, rules: CiRule[], audience: string | null): Promise<Identity | null> {
 	const wrong = audience ? rules.map(mistake).find(Boolean) : "set HOST to this Worker's host name";
 	if (wrong) {
-		console.error(JSON.stringify({ kind: "config", error: `CI is refused: ${wrong}` }));
+		const error = `CI is refused for ${audience ?? "every project"}: ${wrong}`;
+		if (!told.has(error)) console.error(JSON.stringify({ kind: "config", error }));
+		told.add(error);
 		return null;
 	}
 	const claims = await verify(token);

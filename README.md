@@ -31,6 +31,7 @@ The project's `.bazelrc`:
 build --remote_cache=https://cache.example.com/my-app
 build --remote_upload_local_results=false --remote_download_outputs=all
 build --remote_timeout=10s --remote_retries=2
+build --experimental_circuit_breaker_strategy=failure
 build:main --remote_upload_local_results=true --remote_timeout=60s
 ```
 
@@ -57,6 +58,16 @@ build:
 
 Limits:
 
+- `max_bytes` (30 GB), `max_puts` (300,000 large uploads a month) and `max_requests`
+  (3 million a month) can stand in a project's JSON. Past `max_requests` the cache
+  answers 507 and builds go on without it, until the next month or a number above the
+  count in the timer's log line. The count is a sample, right to a few percent.
+- Cloudflare's paid plan includes 10 million requests a month for the whole account. Keep
+  the sum of all projects' `max_requests` below that, less what your other Workers use.
+- A refused request is still billed, about $0.32 a million, and so is one without a
+  token. Only a rule in front of the Worker stops a flood; keep one ready.
+- `--experimental_circuit_breaker_strategy=failure` makes a refused build stop asking
+  after about a dozen errors. The price: any dozen early errors cost that build the cache.
 - Files over 100 MB are not cached; the upload is a warning.
 - Keep `--remote_download_outputs=all`. With it, when a file is missing from the
   cache, the action runs locally without a word, and other cache errors only warn.

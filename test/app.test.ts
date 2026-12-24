@@ -2,7 +2,7 @@ import { applyD1Migrations, createExecutionContext, type D1Migration, waitOnExec
 import { exports, env as testEnv } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import pkg from "../package.json";
-import { type Env, serve, tick } from "../src/app";
+import { type Env, isSampled, serve, tick } from "../src/app";
 import { sha256 } from "../src/cache";
 import type { Config, Identify } from "../src/identity";
 import worker from "../src/index";
@@ -154,7 +154,10 @@ describe("routes", () => {
 
 	it("answers /healthz with the version, and red until every timer has run", async () => {
 		const bare = await exports.default.fetch("https://cache.test/healthz");
-		expect([bare.status, await bare.json()]).toEqual([200, { version: pkg.version, seconds_since_last_run: 0 }]);
+		expect([bare.status, await bare.json()]).toEqual([
+			200,
+			{ version: pkg.version, seconds_since_last_run: 0, projects_over_budget: 0 },
+		]);
 		expect((await ship("/healthz")).status).toBe(503);
 		await tick(env);
 		expect((await ship("/healthz")).status).toBe(200);
@@ -330,6 +333,150 @@ describe("caps", () => {
 		await tick(env);
 		await store(small("b"));
 		expect(await hashes("files")).toEqual([await sha256(small("b"))]);
+	});
+});
+
+describe("the month's requests", () => {
+	const LIMIT = 10_000;
+	const spend = (requests: number) => db.prepare("UPDATE state SET requests = ?1").bind(requests).run();
+	const requests = async (one = db) => one.prepare("SELECT requests FROM state").first("requests");
+	const said = (status: number) =>
+		log.mock.calls.filter(([line]: unknown[]) => JSON.parse(String(line)).status === status);
+	/** Sends as `who`, with the chance fixed: 0 always counts and logs, 1 never. */
+	const roll = (chance: number, path: string, who: Identify = writer, body?: Uint8Array<ArrayBuffer>) => {
+		const headers = body && { "Content-Length": String(body.length) };
+		const request = new Request(`https://cache.test/${path}`, { method: body ? "PUT" : "GET", body, headers });
+		return through((ctx) => serve(request, env, ctx, who, () => chance));
+	};
+	beforeEach(() => {
+		config.max_requests = LIMIT;
+	});
+
+	it("serves below the limit, and at it refuses result reads and every upload without a call to R2", async () => {
+		const [a, b] = [await store(small("a")), await store(large("b"))];
+		const dir = await store(tree([a], "n".repeat(20_000)));
+		await put(`ac/${ACTION}`, actionResult([a, b]));
+		await spend(LIMIT - 1);
+		expect((await get(`ac/${ACTION}`)).status).toBe(200);
+		expect((await put(`ac/${ACTION}`, actionResult([a, b], [dir]))).status).toBe(200);
+		await store(small("c"));
+
+		await spend(LIMIT);
+		await age("files", a, 9);
+		const before = [await db.prepare("SELECT * FROM files").all(), await db.prepare("SELECT * FROM results").all()];
+		const touched = vi.fn(() => Promise.reject(new Error("a call to R2")));
+		env.BUCKET_ONE = { get: touched, put: touched, delete: touched, list: touched };
+		const [small2, large2] = [small("new"), large("new")];
+		const refused = [
+			await get(`ac/${ACTION}`),
+			await get(`ac/${OTHER}`),
+			await put(`cas/${a}`, small("a")),
+			await put(`cas/${b}`, large("b")),
+			await put(`cas/${await sha256(small2)}`, small2),
+			await put(`cas/${await sha256(large2)}`, large2),
+			await put(`ac/${OTHER}`, actionResult([a])),
+			await put(`ac/${ACTION}`, actionResult([b], [dir])),
+		];
+		expect(refused.map(({ status }) => status)).toEqual(refused.map(() => 507));
+		expect(await refused[0].text()).toBe(
+			"the project's requests for this month are used up, builds go on without the cache\n",
+		);
+		expect(touched).not.toHaveBeenCalled();
+		const after = [await db.prepare("SELECT * FROM files").all(), await db.prepare("SELECT * FROM results").all()];
+		expect(after.map(({ results }) => results)).toEqual(before.map(({ results }) => results));
+		expect((await state())?.puts).toBe(2);
+	});
+
+	it("goes on to serve files until 110%", async () => {
+		const files = [await store(small("a")), await store(large("b"))];
+		await spend(LIMIT * 1.1 - 1);
+		for (const file of files) expect((await get(`cas/${file}`)).status).toBe(200);
+		expect((await get(`cas/${OTHER}`)).status).toBe(404);
+		await spend(LIMIT * 1.1);
+		for (const file of [...files, OTHER]) expect((await get(`cas/${file}`)).status).toBe(507);
+	});
+
+	it("counts 1,000 for a chosen request with a valid token, and nothing else", async () => {
+		await roll(0, `one/cas/${ACTION}`);
+		expect(await requests()).toBe(1000);
+		await roll(0, `one/cas/${ACTION}`, writer, small("wrong bytes"));
+		expect(await requests()).toBe(2000);
+		await roll(1, `one/cas/${ACTION}`);
+		expect((await roll(0, `one/cas/${ACTION}`, async () => null)).status).toBe(401);
+		expect([await requests(), await requests(stores.DB_TWO)]).toEqual([2000, 0]);
+	});
+
+	it("chooses 1 in 1,000, to within 10% over a million", () => {
+		let seed = 1;
+		const random = () => {
+			seed = (seed * 48271) % 2147483647;
+			return seed / 2147483647;
+		};
+		let counted = 0;
+		for (let i = 0; i < 1e6; i++) if (isSampled(random)) counted += 1000;
+		expect(Math.abs(counted - 1e6)).toBeLessThan(1e5);
+	});
+
+	it("leaves other projects alone, and opens with a higher limit or a new month", async () => {
+		await spend(LIMIT);
+		expect((await get(`ac/${ACTION}`)).status).toBe(507);
+		expect((await roll(1, `two/ac/${ACTION}`)).status).toBe(404);
+		config.max_requests = LIMIT + 1;
+		expect((await get(`ac/${ACTION}`)).status).toBe(404);
+		config.max_requests = LIMIT;
+		await tick(env);
+		expect((await get(`ac/${ACTION}`)).status).toBe(404); // the first run began this month
+		await spend(LIMIT);
+		await tick(env);
+		expect((await get(`ac/${ACTION}`)).status).toBe(507);
+		await db.exec("UPDATE state SET month = '2020-01'");
+		await tick(env);
+		expect((await get(`ac/${ACTION}`)).status).toBe(404);
+	});
+
+	it("allows 3 million without a number of its own, and wants a whole one", async () => {
+		config.max_requests = undefined;
+		await spend(2_999_999);
+		expect((await get(`ac/${ACTION}`)).status).toBe(404);
+		await spend(3_000_000);
+		expect((await get(`ac/${ACTION}`)).status).toBe(507);
+		config.max_requests = 1.5;
+		expect((await get(`ac/${ACTION}`)).status).toBe(503);
+	});
+
+	it("logs a refusal only for a chosen request, and all else always", async () => {
+		await spend(LIMIT * 1.1);
+		const nobody: Identify = async () => null;
+		for (const chance of [1, 0]) {
+			await roll(chance, `one/ac/${ACTION}`);
+			await roll(chance, `one/cas/${ACTION}`);
+			await roll(chance, `one/cas/${ACTION}`, nobody);
+			await roll(chance, "elsewhere");
+			await roll(chance, `two/ac/${ACTION}`);
+			const lines = [said(507).length, said(401).length, said(404).length];
+			expect(lines).toEqual(chance ? [0, 0, 1] : [2, 1, 3]);
+		}
+		expect(JSON.parse(String(said(507)[0][0]))).toMatchObject({ project: "one", sampled: 1000 });
+		expect(JSON.parse(String(said(401)[0][0]))).toMatchObject({ sampled: 1000 });
+		// A full cache is news, not a flood.
+		await spend(0);
+		await db.exec("UPDATE state SET full = 1");
+		log.mockClear();
+		await roll(1, `one/cas/${await sha256(small("x"))}`, writer, small("x"));
+		expect(said(507)).toHaveLength(1);
+	});
+
+	it("shows in the timer's line and in /healthz, which stays green", async () => {
+		await tick(env);
+		expect(log.mock.calls.flat().join()).toMatch(/"requests":0,.*"max_requests":10000/);
+		expect(errors).not.toHaveBeenCalled();
+		await spend(LIMIT);
+		await tick(env);
+		expect(errors).toHaveBeenCalledTimes(1);
+		const line = JSON.parse(String(errors.mock.calls[0][0]));
+		expect(line).toMatchObject({ project: "one", requests: LIMIT, max_requests: LIMIT, over_budget: true });
+		const health = await ship("/healthz");
+		expect([health.status, await health.json()]).toEqual([200, expect.objectContaining({ projects_over_budget: 1 })]);
 	});
 });
 

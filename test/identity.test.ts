@@ -203,6 +203,13 @@ describe("ci_rules", () => {
 describe("GitLab's keys", () => {
 	const later = (seconds: number) => vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + seconds * 1000 });
 
+	it("logs a mistake in the config once, not for every request", async () => {
+		config.ci_rules = [{ ...write, issuer: "https://gitlab.example.com" }];
+		for (let i = 0; i < 3; i++) expect(await put(await token())).toBe(401);
+		expect(errors).toHaveBeenCalledTimes(1);
+		expect(String(errors.mock.lastCall)).toContain("https://cache.test/one");
+	});
+
 	it("fetches them once, whatever wrong tokens come", async () => {
 		expect(await put(await token())).toBe(200);
 		for (let i = 0; i < 5; i++) expect(await put(await token({}, { kid: `x${i}` }))).toBe(401);
