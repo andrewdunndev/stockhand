@@ -1,7 +1,7 @@
 {
 	"name": "stockhand",
 	"version": "0.0.0",
-	"description": "A Bazel remote cache on Cloudflare Workers. Not usable yet.",
+	"description": "A Bazel remote cache on Cloudflare Workers.",
 	"repository": {
 		"type": "git",
 		"url": "https://gitlab.com/dunn.dev/stockhand.git"

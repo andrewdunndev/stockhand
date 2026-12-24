@@ -1,8 +1,5 @@
 # Security
 
-stockhand is not usable yet and has no releases. This document says how to report
-a problem.
-
 ## Reporting a vulnerability
 
 Email **andrew@dunn.dev** with the subject line `[SECURITY] stockhand`. Include:

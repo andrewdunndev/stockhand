@@ -12,6 +12,7 @@ const stores = testEnv as unknown as {
 	MIGRATIONS: D1Migration[];
 	DB_ONE: D1Database;
 	DB_TWO: D1Database;
+	DB_NEW: D1Database;
 	BUCKET_ONE: R2Bucket;
 	BUCKET_TWO: R2Bucket;
 };
@@ -78,6 +79,11 @@ async function store(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 }
 const keys = async () => (await bucket.list()).objects.map(({ key }) => key);
 const state = () => db.prepare("SELECT * FROM state").first<Record<string, number>>();
+/** The timer's last line about project one. */
+const ran = () =>
+	log.mock.calls
+		.map(([line]: unknown[]) => JSON.parse(String(line)))
+		.findLast((line: Record<string, unknown>) => line.kind === "timer" && line.project === "one");
 const hashes = async (table: string) =>
 	(await db.prepare(`SELECT hash FROM ${table} ORDER BY hash`).all<{ hash: string }>()).results.map((row) => row.hash);
 const age = (table: string, hash: string, days: number) =>
@@ -126,7 +132,8 @@ describe("who may do what", () => {
 		await ship(path, { headers: basic("ann's token") });
 		expect(log).toHaveBeenCalledTimes(1);
 		const line = String(log.mock.calls[0][0]);
-		expect(JSON.parse(line)).toMatchObject({ project: "one", who: "ann", kind: "cas", method: "GET", status: 404 });
+		const told = { project: "one", who: "ann", kind: "cas", hash: ACTION, method: "GET", status: 404 };
+		expect(JSON.parse(line)).toMatchObject(told);
 		expect(line).not.toContain("token");
 	});
 });
@@ -148,8 +155,43 @@ describe("routes", () => {
 		env = { PROJECT_MY_APP: config, DB_MY_APP: stores.DB_TWO, BUCKET_MY_APP: stores.BUCKET_TWO };
 		expect((await ship(`/my-app/cas/${ACTION}`, { headers: basic("ann's token") })).status).toBe(404);
 		delete env.BUCKET_MY_APP;
-		expect((await ship(`/my-app/cas/${ACTION}`, { headers: basic("ann's token") })).status).toBe(503);
-		expect(log.mock.lastCall?.[0]).toContain("BUCKET_MY_APP");
+		log.mockClear();
+		const failed = await ship(`/my-app/cas/${ACTION}`, { headers: basic("ann's token") });
+		expect([failed.status, await failed.text()]).toEqual([
+			503,
+			"the cache failed on this request, the reason is in the Worker's log\n",
+		]);
+		expect(errors.mock.lastCall?.[0]).toContain("BUCKET_MY_APP");
+		expect(log).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["PROJECT_my_app", { readers: [] }, "must be named PROJECT_MY_APP"],
+		["PROJECT_MY_APP", '{"readers": []}', "PROJECT_MY_APP must be a JSON variable, not text"],
+		["PROJECT_MY_APP", "", "PROJECT_MY_APP must be a JSON variable, not text"],
+	])("turns /healthz red and says why in the log for %s = %j", async (variable, value, reason) => {
+		env = { ...env, [variable]: value, DB_MY_APP: stores.DB_TWO, BUCKET_MY_APP: stores.BUCKET_TWO };
+		await tick(env);
+		expect((await ship("/healthz")).status).toBe(503);
+		expect(errors.mock.calls.flat()).toEqual([expect.stringContaining(reason), expect.stringContaining(reason)]);
+	});
+
+	it("keeps /healthz green when a project is added, and red if its timer does not run for 3 hours", async () => {
+		await applyD1Migrations(stores.DB_NEW, stores.MIGRATIONS);
+		env = { PROJECT_NEW: config, DB_NEW: stores.DB_NEW, BUCKET_NEW: stores.BUCKET_TWO };
+		expect((await ship("/healthz")).status).toBe(200);
+		await stores.DB_NEW.exec("UPDATE state SET last_run = last_run - 10900");
+		expect((await ship("/healthz")).status).toBe(503);
+	});
+
+	it("says how to repair a state table without its row", async () => {
+		await db.exec("DELETE FROM state");
+		await tick(env);
+		expect((await ship("/healthz")).status).toBe(503);
+		expect((await put(`cas/${await sha256(small("a"))}`, small("a"))).status).toBe(503);
+		expect((await put(`ac/${ACTION}`, actionResult([]))).status).toBe(503);
+		const repair = expect.stringContaining("run INSERT INTO state DEFAULT VALUES");
+		expect(errors.mock.calls.flat()).toEqual([repair, repair, repair, repair]);
 	});
 
 	it("answers /healthz with the version, and red until every timer has run", async () => {
@@ -251,8 +293,22 @@ describe("results", () => {
 			.run();
 		const files = await hashes("files");
 		expect((await put(`ac/${ACTION}`, actionResult(files.slice(1)))).status).toBe(200);
-		expect((await put(`ac/${ACTION}`, actionResult(files))).status).toBe(413);
-		expect((await put(`ac/${ACTION}`, new Uint8Array(1024 * 1024 + 1))).status).toBe(413);
+		const many = await put(`ac/${ACTION}`, actionResult(files));
+		expect([many.status, await many.text()]).toEqual([413, expect.stringMatching(/ 10000 files, .*no-remote-cache-/)]);
+	});
+
+	it("says which size is too large", async () => {
+		const long = await put(`ac/${ACTION}`, new Uint8Array(1024 * 1024 + 1));
+		expect([long.status, await long.text()]).toEqual([
+			413,
+			expect.stringMatching(/result .* 1 MiB, .*no-remote-cache-/),
+		]);
+		const dir = await store(new Uint8Array(16 * 1024 * 1024 + 1));
+		const wide = await put(`ac/${ACTION}`, actionResult([], [dir]));
+		expect([wide.status, await wide.text()]).toEqual([
+			413,
+			expect.stringMatching(/directory .* 16 MiB, .*no-remote-cache-/),
+		]);
 	});
 
 	it("writes a use down once a day, and then for the files too", async () => {
@@ -315,6 +371,39 @@ describe("midnight inside the batch that touches a result", () => {
 });
 
 describe("caps", () => {
+	it.each([
+		["emptying = 1, full = 1, puts = 9", ["is being emptied", "is being emptied", "is being emptied"]],
+		["full = 1, puts = 9", ["is full,", "is full,", "is full,"]],
+		["puts = 9, bytes = 90000", ["stored", "higher max_puts", "stored"]],
+		["bytes = 90000", ["stored", "does not fit under max_bytes, raise it", "stored"]],
+	])("says what refused a small file, a large one and a result: %s", async (columns, reasons) => {
+		Object.assign(config, { max_bytes: 100_000, max_puts: 9 });
+		await db.exec(`UPDATE state SET ${columns}`);
+		const [a, b] = [small("a"), large("b")];
+		const answers = [
+			await put(`cas/${await sha256(a)}`, a),
+			await put(`cas/${await sha256(b)}`, b),
+			await put(`ac/${ACTION}`, actionResult([])),
+		];
+		expect(answers.map(({ status }) => status)).toEqual(reasons.map((reason) => (reason === "stored" ? 200 : 507)));
+		const told = log.mock.calls.map(([line]: unknown[]) => JSON.parse(String(line)).outcome);
+		expect(told).toEqual(reasons.map((reason) => expect.stringContaining(reason)));
+	});
+
+	it("says that an emptying began while a large file was on its way", async () => {
+		const bytes = large("late");
+		env.BUCKET_ONE = {
+			put: async (...args: Parameters<R2Bucket["put"]>) => {
+				await db.exec("UPDATE state SET emptying = 1");
+				return bucket.put(...args);
+			},
+			delete: (key: string) => bucket.delete(key),
+		};
+		const response = await put(`cas/${await sha256(bytes)}`, bytes);
+		expect([response.status, await response.text()]).toEqual([507, expect.stringContaining("is being emptied")]);
+		expect(await keys()).toEqual([]);
+	});
+
 	it("refuses a large file over max_bytes, and one over max_puts until the month ends", async () => {
 		Object.assign(config, { max_bytes: 50_000, max_puts: 3 });
 		await store(large("1"));
@@ -382,12 +471,14 @@ describe("caps", () => {
 		const file = await store(small("a"));
 		await db.prepare(`UPDATE files SET db = 1600000000, used = ${DAYS} - 1`).run();
 		await tick(env);
+		expect(ran()).toMatchObject({ full: 1, r2_bytes: 0, d1_bytes: 1.6e9, max_d1_bytes: 1.5e9 });
 		expect(await hashes("files")).toEqual([file]);
 		expect((await put(`cas/${await sha256(small("b"))}`, small("b"))).status).toBe(507);
 		expect((await put(`ac/${ACTION}`, actionResult([file]))).status).toBe(507);
 		expect((await get(`cas/${file}`)).status).toBe(200);
 		await age("files", file, 2);
 		await tick(env);
+		expect(ran()).toMatchObject({ full: 0, d1_bytes: 0, deleted: 1 });
 		await store(small("b"));
 		expect(await hashes("files")).toEqual([await sha256(small("b"))]);
 	});
@@ -436,8 +527,11 @@ describe("the month's requests", () => {
 			await put(`ac/${ACTION}`, actionResult([b], [dir])),
 		];
 		expect(refused.map(({ status }) => status)).toEqual(refused.map(() => 507));
-		expect(await refused[0].text()).toBe(
-			"the project's requests for this month are used up, builds go on without the cache\n",
+		const texts = await Promise.all(refused.map((response) => response.text()));
+		expect(new Set(texts)).toEqual(
+			new Set([
+				"the project's requests for this month are used up, builds go on without the cache until next month or a higher max_requests\n",
+			]),
 		);
 		expect(touched).not.toHaveBeenCalled();
 		const after = [await db.prepare("SELECT * FROM files").all(), await db.prepare("SELECT * FROM results").all()];
@@ -552,6 +646,30 @@ describe("the month's requests", () => {
 });
 
 describe("timer", () => {
+	it("logs the state after its run with the caps, and D1's bytes only when it counted", async () => {
+		Object.assign(config, { max_bytes: 100_000, max_puts: 7 });
+		await store(large("a"));
+		const now = { full: 0, emptying: 0, r2_bytes: 20_000, max_bytes: 100_000, puts: 1, max_puts: 7 };
+		await db.exec("UPDATE state SET month = strftime('%Y-%m', 'now')");
+		await tick(env);
+		expect(ran()).toMatchObject({ ...now, d1_bytes: 500 });
+		await tick(env);
+		expect(ran()).toMatchObject(now);
+		expect(ran()).not.toHaveProperty("d1_bytes");
+	});
+
+	it("logs an emptying that it could not finish", async () => {
+		await store(small("a"));
+		await db.exec("UPDATE state SET emptying = 1");
+		// Stands for a run that is stopped, or overtaken, before the last file is gone.
+		env.DB_ONE = {
+			prepare: (sql: string) => db.prepare(sql.startsWith("DELETE FROM files") ? sql.replace("<= ?1", "< 0") : sql),
+			batch: (statements: D1PreparedStatement[]) => db.batch(statements),
+		};
+		await tick(env);
+		expect(ran()).toMatchObject({ emptying: 1 });
+	});
+
 	it("empties a project: closed at once, open after the next run", async () => {
 		const [a, b] = [await store(small("a")), await store(large("b"))];
 		await put(`ac/${ACTION}`, actionResult([a, b]));

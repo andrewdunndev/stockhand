@@ -29,8 +29,17 @@ const ROW = 500; // what a row costs D1 besides its bytes
 const PAGE = 1000; // rows per delete; also the most keys R2 deletes in one call
 const D1_CAP = 1.5e9;
 const MAX_FILES = 10_000;
-const MAX_TREE = 16 * 1024 * 1024;
-export const MAX_RESULT = 1024 * 1024;
+const MIB = 1024 * 1024;
+const MAX_TREE = 16 * MIB;
+export const MAX_RESULT = MIB;
+
+const tooLarge = (what: string): Answer => ({
+	status: 413,
+	outcome: `${what}, tag the action no-remote-cache-upload`,
+});
+export const LONG_RESULT = tooLarge(`a result may have at most ${MAX_RESULT / MIB} MiB`);
+const MANY_FILES = tooLarge(`a result may name at most ${MAX_FILES} files`);
+const LARGE_TREE = tooLarge(`the listing of an output directory may have at most ${MAX_TREE / MIB} MiB`);
 
 // The empty file. Bazel never sends it and never asks for it.
 const EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -41,14 +50,33 @@ const MONTH = "strftime('%Y-%m', unixepoch(), 'unixepoch')";
 const EMPTYING = "(SELECT emptying FROM state)";
 
 const NOT_STORED: Answer = { status: 404, outcome: "not stored" };
-export const SPENT: Answer = {
-	status: 507,
-	outcome: "the project's requests for this month are used up, builds go on without the cache",
-};
-const CLOSED: Answer = { status: 507, outcome: "the cache is full or being emptied, nothing was stored" };
+// The reasons for a 507. Each says when it ends.
+const refuse = (outcome: string): Answer => ({ status: 507, outcome });
+export const SPENT = refuse(
+	"the project's requests for this month are used up, builds go on without the cache until next month or a higher max_requests",
+);
+const EMPTIED = refuse("the cache is being emptied, it takes files again when an hourly run has finished that");
+const FULL = refuse(`the cache is full, it takes files again when an hourly run finds enough unused for ${GRACE} days`);
+const NO_PUTS = refuse("the project's large uploads for this month are used up, until next month or a higher max_puts");
+const NO_ROOM = refuse(
+	`the file does not fit under max_bytes, raise it or wait: near that limit an hourly run drops what is unused for ${GRACE} days`,
+);
+
+/** Why a batch stored nothing, from the state it read itself: a later look may find another. */
+function refusal(state: { spent: number; emptying: number; full: number }, otherwise: Answer): Answer {
+	if (state.spent) return SPENT;
+	if (state.emptying) return EMPTIED;
+	return state.full ? FULL : otherwise;
+}
 
 export async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 	return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
+}
+
+/** The one row of `state`. */
+function only<T>(row: T | null | undefined): T {
+	if (!row) throw new Error("the state table has no row, run INSERT INTO state DEFAULT VALUES");
+	return row;
 }
 
 /** Adds the requests that one chosen request stands for. */
@@ -61,7 +89,8 @@ export async function putFile(p: Project, hash: string, size: number, body: Read
 	const mismatch: Answer = { status: 400, outcome: "the bytes do not have the SHA-256 in the path" };
 	if (small && (await sha256(small)) !== hash) return mismatch;
 
-	const [, added, after] = await p.db.batch<{ spent: number; known: number }>([
+	type State = { spent: number; emptying: number; full: number; no_puts: number; known: number };
+	const [, added, after] = await p.db.batch<State>([
 		p.db
 			.prepare(`UPDATE files SET used = ${TODAY} WHERE hash = ?1 AND used <= ${TODAY} - ${TOUCH}
 				AND EXISTS (SELECT 1 FROM state WHERE NOT emptying AND requests < ?2)`)
@@ -77,18 +106,17 @@ export async function putFile(p: Project, hash: string, size: number, body: Read
 						AND NOT EXISTS (SELECT 1 FROM files WHERE hash = ?1)`)
 					.bind(hash, size, p.maxPuts, p.maxBytes, p.maxRequests),
 		p.db
-			.prepare(`SELECT requests >= ?2 AS spent, NOT emptying AND EXISTS (SELECT 1 FROM files WHERE hash = ?1) AS known
-				FROM state`)
-			.bind(hash, p.maxRequests),
+			.prepare(`SELECT requests >= ?2 AS spent, emptying, full, puts >= ?3 AS no_puts,
+				NOT emptying AND EXISTS (SELECT 1 FROM files WHERE hash = ?1) AS known FROM state`)
+			.bind(hash, p.maxRequests, p.maxPuts),
 	]);
-	const { spent, known } = after.results[0];
-	if (spent) return SPENT;
-	if (small) return known ? { status: 200, outcome: added.meta.changes ? "stored" : "known", from: "d1" } : CLOSED;
-	if (known) {
-		await body?.pipeTo(new WritableStream());
-		return { status: 200, outcome: "known", from: "d1" };
+	const state = only(after.results[0]);
+	if (state.spent) return SPENT;
+	if (state.known) {
+		if (!small) await body?.pipeTo(new WritableStream());
+		return { status: 200, outcome: small && added.meta.changes ? "stored" : "known", from: "d1" };
 	}
-	if (!added.meta.changes) return CLOSED;
+	if (small || !added.meta.changes) return refusal(state, state.no_puts ? NO_PUTS : NO_ROOM);
 
 	// A fresh key for every upload, so that no delete, however late, can hit a file sent again.
 	const key = `${hash}/${crypto.randomUUID()}`;
@@ -108,7 +136,7 @@ export async function putFile(p: Project, hash: string, size: number, body: Read
 		p.db.prepare("SELECT key FROM files WHERE hash = ?1").bind(hash),
 	]);
 	if (kept.results[0]?.key !== key) await p.bucket.delete(key);
-	return kept.results.length ? { status: 200, outcome: "stored", from: "r2" } : CLOSED;
+	return kept.results.length ? { status: 200, outcome: "stored", from: "r2" } : EMPTIED;
 }
 
 /** Beyond the month's requests by a tenth, so that a build can still fetch the files of a result it was given. */
@@ -149,29 +177,28 @@ const TOUCH_FILES = `UPDATE files SET used = (SELECT used FROM results WHERE has
 
 export async function putResult(p: Project, hash: string, body: Uint8Array): Promise<Answer> {
 	const missing: Answer = { status: 409, outcome: "a file this result names is not stored, upload the files first" };
-	const tooLarge: Answer = { status: 413, outcome: "the result names too many files, or too large a tree" };
 	let named: Set<string>;
 	try {
 		const { files, trees } = readResult(body);
 		named = new Set([...files, ...trees]);
 		named.delete(EMPTY);
-		if (named.size > MAX_FILES) return tooLarge;
+		if (named.size > MAX_FILES) return MANY_FILES;
 		for (const tree of new Set(trees)) {
 			if (tree === EMPTY) continue;
 			const file = await getFile(p, tree, p.maxRequests);
 			if (file === SPENT) return SPENT;
 			if (!file.body) return missing;
-			if ((file.bytes ?? 0) > MAX_TREE) return tooLarge;
+			if ((file.bytes ?? 0) > MAX_TREE) return LARGE_TREE;
 			for (const inner of readTree(await new Response(file.body).bytes())) named.add(inner);
 			named.delete(EMPTY);
-			if (named.size > MAX_FILES) return tooLarge;
+			if (named.size > MAX_FILES) return MANY_FILES;
 		}
 	} catch (error) {
 		if (error instanceof Malformed) return { status: 400, outcome: `not an ActionResult: ${error.message}` };
 		throw error;
 	}
 	const files = JSON.stringify([...named]);
-	const [stored, , after] = await p.db.batch<{ spent: number; closed: number }>([
+	const [stored, , after] = await p.db.batch<{ spent: number; emptying: number; full: number }>([
 		p.db
 			.prepare(`INSERT INTO results (hash, body, files, db, used) SELECT ?1, ?2, ?3, ?4, ${TODAY}
 				FROM state WHERE NOT emptying AND NOT full AND requests < ?5
@@ -180,12 +207,10 @@ export async function putResult(p: Project, hash: string, body: Uint8Array): Pro
 				used = max(used, excluded.used)`)
 			.bind(hash, body, files, body.length + files.length + ROW, p.maxRequests),
 		p.db.prepare(TOUCH_FILES).bind(hash),
-		p.db.prepare("SELECT requests >= ?1 AS spent, emptying OR full AS closed FROM state").bind(p.maxRequests),
+		p.db.prepare("SELECT requests >= ?1 AS spent, emptying, full FROM state").bind(p.maxRequests),
 	]);
 	if (stored.meta.changes) return { status: 200, outcome: "stored", from: "d1" };
-	const { spent, closed } = after.results[0];
-	if (spent) return SPENT;
-	return closed ? CLOSED : missing;
+	return refusal(only(after.results[0]), missing);
 }
 
 export async function getResult(p: Project, hash: string): Promise<Answer> {
@@ -210,13 +235,16 @@ export async function getResult(p: Project, hash: string): Promise<Answer> {
 	return { status: 200, outcome: "hit", body: new Uint8Array(row.body), bytes: row.body.length, from: "d1" };
 }
 
-/** The hourly run: finish an emptying, count, evict, sweep. It may die anywhere, or meet another run. */
-export async function maintain(p: Project): Promise<Record<string, number | null>> {
+/**
+ * The hourly run: finish an emptying, count, evict, sweep. It may die anywhere, or meet another run.
+ * Returns the state after it, each figure with its cap; `d1_bytes` only if the run counted.
+ */
+export async function maintain(p: Project): Promise<Record<string, number | null | undefined>> {
 	const [, { results }] = await p.db.batch<{ now: number; today: number; emptying: number }>([
 		p.db.prepare(`UPDATE state SET puts = 0, requests = 0, month = ${MONTH} WHERE month <> ${MONTH}`),
 		p.db.prepare(`SELECT unixepoch() AS now, ${TODAY} AS today, emptying FROM state`),
 	]);
-	const { now, today, emptying } = results[0];
+	const { now, today, emptying } = only(results[0]);
 	let deleted = 0;
 	if (emptying) {
 		deleted += await remove(p, Number.MAX_SAFE_INTEGER, 1);
@@ -231,24 +259,24 @@ export async function maintain(p: Project): Promise<Record<string, number | null
 		.prepare(`SELECT swept < ?1 AS sweep FROM state WHERE swept < ?1 OR full OR bytes >= ?2 * 0.9`)
 		.bind(today, p.maxBytes)
 		.first<{ sweep: number }>();
-	let cut: number | null = null;
-	if (due) {
-		cut = await count(p);
-		if (cut !== null) {
-			deleted += await remove(p, cut, 0);
-			await count(p);
-		}
+	let counted = due && (await count(p));
+	const cut = counted?.cut ?? null;
+	if (cut !== null) {
+		deleted += await remove(p, cut, 0);
+		counted = await count(p);
 	}
 	const strays = due?.sweep ? await sweep(p, now) : 0;
 	const state = await p.db
-		.prepare("UPDATE state SET last_run = unixepoch(), swept = max(swept, ?1) RETURNING bytes, puts, requests, full")
-		.bind(due?.sweep ? today : 0)
-		.first<{ bytes: number; puts: number; requests: number; full: number }>();
-	return { ...state, max_requests: p.maxRequests, cut, deleted, strays };
+		.prepare(`UPDATE state SET last_run = unixepoch(), swept = max(swept, ?1)
+			RETURNING full, emptying, bytes AS r2_bytes, ?2 AS max_bytes, puts, ?3 AS max_puts,
+			requests, ?4 AS max_requests`)
+		.bind(due?.sweep ? today : 0, p.maxBytes, p.maxPuts, p.maxRequests)
+		.first<Record<string, number>>();
+	return { ...state, d1_bytes: counted?.db, max_d1_bytes: D1_CAP, cut, deleted, strays };
 }
 
-/** Corrects `bytes` and `full`. Returns the day up to which rows must go, or null. */
-async function count(p: Project): Promise<number | null> {
+/** Corrects `bytes` and `full`. Returns what the rows cost D1, and the day up to which they must go, or null. */
+async function count(p: Project): Promise<{ db: number; cut: number | null }> {
 	const rows = "(SELECT used, size, db FROM files UNION ALL SELECT used, 0, db FROM results)";
 	const [, { results: days }] = await p.db.batch<{ used: number; size: number; db: number; old: number }>([
 		p.db
@@ -259,16 +287,17 @@ async function count(p: Project): Promise<number | null> {
 			FROM ${rows} GROUP BY used ORDER BY used`),
 	]);
 	let size = days.reduce((sum, day) => sum + day.size, 0);
-	let db = days.reduce((sum, day) => sum + day.db, 0);
-	if (size <= p.maxBytes * 0.9 && db <= D1_CAP * 0.9) return null;
+	const total = days.reduce((sum, day) => sum + day.db, 0);
 	let cut: number | null = null;
+	if (size <= p.maxBytes * 0.9 && total <= D1_CAP * 0.9) return { db: total, cut };
+	let db = total;
 	for (const day of days) {
 		if (!day.old || (size <= p.maxBytes * 0.8 && db <= D1_CAP * 0.8)) break;
 		size -= day.size;
 		db -= day.db;
 		cut = day.used;
 	}
-	return cut;
+	return { db: total, cut };
 }
 
 /**
@@ -326,6 +355,5 @@ export async function condition(p: Project): Promise<{ age: number; spent: numbe
 		.prepare("SELECT unixepoch() - last_run AS age, requests >= ?1 AS spent FROM state")
 		.bind(p.maxRequests)
 		.first<{ age: number; spent: number }>();
-	if (!row) throw new Error("the state table is empty, apply the migrations");
-	return row;
+	return only(row);
 }

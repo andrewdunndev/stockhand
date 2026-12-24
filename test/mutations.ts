@@ -50,7 +50,7 @@ export const mutations: Record<string, Edit[]> = {
 	"a missing object drops a row by hash alone": [["AND key = ?2", "AND ?2 = ?2", 2]],
 	"a result PUT does not check emptying": [
 		[/(INSERT INTO results .*?FROM state WHERE) NOT emptying AND/s, "$1"],
-		["emptying OR full AS closed", "full AS closed"],
+		["AS spent, emptying, full FROM state", "AS spent, 0 AS emptying, full FROM state"],
 	],
 	"a file PUT does not check emptying": [
 		["FROM state WHERE NOT emptying AND NOT full AND requests < ?4", "FROM state WHERE NOT full AND requests < ?4"],

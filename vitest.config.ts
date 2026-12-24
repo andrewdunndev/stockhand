@@ -16,7 +16,7 @@ export default defineConfig({
 					RACE_SEEDS: Number(process.env.RACE_SEEDS ?? 40),
 					RACE_STEPS: Number(process.env.RACE_STEPS ?? 1000),
 				},
-				d1Databases: ["DB_ONE", "DB_TWO", "RACE_DB_ONE", "RACE_DB_TWO"],
+				d1Databases: ["DB_ONE", "DB_TWO", "DB_NEW", "RACE_DB_ONE", "RACE_DB_TWO"],
 				r2Buckets: ["BUCKET_ONE", "BUCKET_TWO"],
 			},
 		}),

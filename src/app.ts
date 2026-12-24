@@ -5,6 +5,7 @@ import {
 	countRequests,
 	getFile,
 	getResult,
+	LONG_RESULT,
 	MAX_RESULT,
 	maintain,
 	type Project,
@@ -33,8 +34,10 @@ const projects = (env: Env) =>
 
 /** The one place where a project's name becomes its stores. */
 function open(env: Env, name: string): { config: Config; project: Project } | null {
-	const config = env[PREFIX + suffix(name)] as Config | undefined;
-	if (!config) return null;
+	const variable = PREFIX + suffix(name);
+	const config = env[variable] as Config | undefined;
+	if (config === undefined) return null;
+	if (typeof config !== "object" || !config) throw new Error(`${variable} must be a JSON variable, not text`);
 	const db = env[`DB_${suffix(name)}`] as D1Database | undefined;
 	const bucket = env[`BUCKET_${suffix(name)}`] as R2Bucket | undefined;
 	const { max_bytes: maxBytes = 30e9, max_puts: maxPuts = 300_000, max_requests: maxRequests = 3_000_000 } = config;
@@ -43,6 +46,13 @@ function open(env: Env, name: string): { config: Config; project: Project } | nu
 		throw new Error(`project ${name}: max_bytes, max_puts and max_requests must be whole numbers`);
 	}
 	return { config, project: { db, bucket, maxBytes, maxPuts, maxRequests } };
+}
+
+/** For a name from `projects`: its variable is there, so if it does not open, it is not spelled as `open` wants it. */
+function openListed(env: Env, name: string): Project {
+	const opened = open(env, name);
+	if (!opened) throw new Error(`project ${name}: its variable must be named ${PREFIX}${suffix(name)}`);
+	return opened.project;
 }
 
 type Line = Record<string, unknown>;
@@ -68,13 +78,15 @@ async function respond(request: Request, env: Env, identify: Identify, sampled: 
 		answer = await route(request, env, identify, sampled, line);
 	} catch (error) {
 		line.error = String(error);
-		answer = { status: 503, outcome: "the cache could not reach its storage or GitLab's keys, try again later" };
+		answer = { status: 503, outcome: "the cache failed on this request, the reason is in the Worker's log" };
 	}
 	const { body, ...rest } = answer;
 	// What a flood is made of: strangers, and a project over its requests. A line for each would cost more than the refusal.
 	const flood = answer === SPENT || (!line.who && answer.status < 500);
 	if (!flood || sampled) {
-		console.log(JSON.stringify({ ...line, ...rest, ...(flood && { sampled: SAMPLE }), ms: Date.now() - start }));
+		const text = JSON.stringify({ ...line, ...rest, ...(flood && { sampled: SAMPLE }), ms: Date.now() - start });
+		if (line.error) console.error(text);
+		else console.log(text);
 	}
 	const headers = new Headers({ "Cache-Control": "private, no-store" });
 	if (answer.status === 401) headers.set("WWW-Authenticate", 'Basic realm="stockhand"');
@@ -91,7 +103,7 @@ async function route(request: Request, env: Env, identify: Identify, sampled: bo
 	if (pathname === "/healthz" && request.method === "GET") return health(env);
 	const [, name, kind, hash] = ROUTE.exec(pathname) ?? [];
 	if (!name) return { status: 404, outcome: "no such path, use /<project>/ac/<sha256> or /<project>/cas/<sha256>" };
-	Object.assign(line, { project: name, kind });
+	Object.assign(line, { project: name, kind, hash });
 	const put = request.method === "PUT";
 	if (!put && request.method !== "GET") return { status: 405, outcome: "only GET and PUT" };
 
@@ -117,19 +129,14 @@ async function route(request: Request, env: Env, identify: Identify, sampled: bo
 	const size = Number(length);
 	line.bytes = size;
 	if (kind === "cas") return putFile(project, hash, size, request.body);
-	if (size > MAX_RESULT) return { status: 413, outcome: `a result may have ${MAX_RESULT} bytes` };
+	if (size > MAX_RESULT) return LONG_RESULT;
 	return putResult(project, hash, await request.bytes());
 }
 
 /** Red when a project's timer has not finished a run for 3 hours. Says nothing about which.
  * A project over its requests is no fault, so it is only counted. */
 async function health(env: Env): Promise<Answer> {
-	const all = await Promise.all(
-		projects(env).map(async (name) => {
-			const opened = open(env, name);
-			return opened ? condition(opened.project) : { age: 0, spent: 0 };
-		}),
-	);
+	const all = await Promise.all(projects(env).map(async (name) => condition(openListed(env, name))));
 	const age = Math.max(0, ...all.map((one) => one.age));
 	const status = age > RUN_OVERDUE ? 503 : 200;
 	const body = new TextEncoder().encode(
@@ -147,11 +154,10 @@ export async function tick(env: Env): Promise<void> {
 	for (const name of projects(env)) {
 		const start = Date.now();
 		try {
-			const opened = open(env, name);
-			if (!opened) continue;
-			const run = await maintain(opened.project);
+			const project = openListed(env, name);
+			const run = await maintain(project);
 			const line = { project: name, kind: "timer", ...run, ms: Date.now() - start };
-			if ((run.requests ?? 0) < opened.project.maxRequests) console.log(JSON.stringify(line));
+			if ((run.requests ?? 0) < project.maxRequests) console.log(JSON.stringify(line));
 			else console.error(JSON.stringify({ ...line, over_budget: true }));
 		} catch (error) {
 			console.error(JSON.stringify({ project: name, kind: "timer", error: String(error), ms: Date.now() - start }));
