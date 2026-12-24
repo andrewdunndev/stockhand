@@ -41,11 +41,24 @@ const MONTH = "strftime('%Y-%m', unixepoch(), 'unixepoch')";
 const EMPTYING = "(SELECT emptying FROM state)";
 
 const NOT_STORED: Answer = { status: 404, outcome: "not stored" };
-export const SPENT: Answer = {
-	status: 507,
-	outcome: "the project's requests for this month are used up, builds go on without the cache",
-};
-const CLOSED: Answer = { status: 507, outcome: "the cache is full or being emptied, nothing was stored" };
+// The reasons for a 507. Each says when it ends.
+const refuse = (outcome: string): Answer => ({ status: 507, outcome });
+export const SPENT = refuse(
+	"the project's requests for this month are used up, builds go on without the cache until next month or a higher max_requests",
+);
+const EMPTIED = refuse("the cache is being emptied, it takes files again when an hourly run has finished that");
+const FULL = refuse(`the cache is full, it takes files again when an hourly run finds enough unused for ${GRACE} days`);
+const NO_PUTS = refuse("the project's large uploads for this month are used up, until next month or a higher max_puts");
+const NO_ROOM = refuse(
+	`the file does not fit under max_bytes, until an hourly run finds enough unused for ${GRACE} days or max_bytes is higher`,
+);
+
+/** Why a batch stored nothing, from the state it read itself: a later look may find another. */
+function refusal(state: { spent: number; emptying: number; full: number }, otherwise: Answer): Answer {
+	if (state.spent) return SPENT;
+	if (state.emptying) return EMPTIED;
+	return state.full ? FULL : otherwise;
+}
 
 export async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 	return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
@@ -61,7 +74,8 @@ export async function putFile(p: Project, hash: string, size: number, body: Read
 	const mismatch: Answer = { status: 400, outcome: "the bytes do not have the SHA-256 in the path" };
 	if (small && (await sha256(small)) !== hash) return mismatch;
 
-	const [, added, after] = await p.db.batch<{ spent: number; known: number }>([
+	type State = { spent: number; emptying: number; full: number; no_puts: number; known: number };
+	const [, added, after] = await p.db.batch<State>([
 		p.db
 			.prepare(`UPDATE files SET used = ${TODAY} WHERE hash = ?1 AND used <= ${TODAY} - ${TOUCH}
 				AND EXISTS (SELECT 1 FROM state WHERE NOT emptying AND requests < ?2)`)
@@ -77,18 +91,17 @@ export async function putFile(p: Project, hash: string, size: number, body: Read
 						AND NOT EXISTS (SELECT 1 FROM files WHERE hash = ?1)`)
 					.bind(hash, size, p.maxPuts, p.maxBytes, p.maxRequests),
 		p.db
-			.prepare(`SELECT requests >= ?2 AS spent, NOT emptying AND EXISTS (SELECT 1 FROM files WHERE hash = ?1) AS known
-				FROM state`)
-			.bind(hash, p.maxRequests),
+			.prepare(`SELECT requests >= ?2 AS spent, emptying, full, puts >= ?3 AS no_puts,
+				NOT emptying AND EXISTS (SELECT 1 FROM files WHERE hash = ?1) AS known FROM state`)
+			.bind(hash, p.maxRequests, p.maxPuts),
 	]);
-	const { spent, known } = after.results[0];
-	if (spent) return SPENT;
-	if (small) return known ? { status: 200, outcome: added.meta.changes ? "stored" : "known", from: "d1" } : CLOSED;
-	if (known) {
-		await body?.pipeTo(new WritableStream());
-		return { status: 200, outcome: "known", from: "d1" };
+	const state = after.results[0];
+	if (state.spent) return SPENT;
+	if (state.known) {
+		if (!small) await body?.pipeTo(new WritableStream());
+		return { status: 200, outcome: small && added.meta.changes ? "stored" : "known", from: "d1" };
 	}
-	if (!added.meta.changes) return CLOSED;
+	if (small || !added.meta.changes) return refusal(state, state.no_puts ? NO_PUTS : NO_ROOM);
 
 	// A fresh key for every upload, so that no delete, however late, can hit a file sent again.
 	const key = `${hash}/${crypto.randomUUID()}`;
@@ -108,7 +121,7 @@ export async function putFile(p: Project, hash: string, size: number, body: Read
 		p.db.prepare("SELECT key FROM files WHERE hash = ?1").bind(hash),
 	]);
 	if (kept.results[0]?.key !== key) await p.bucket.delete(key);
-	return kept.results.length ? { status: 200, outcome: "stored", from: "r2" } : CLOSED;
+	return kept.results.length ? { status: 200, outcome: "stored", from: "r2" } : EMPTIED;
 }
 
 /** Beyond the month's requests by a tenth, so that a build can still fetch the files of a result it was given. */
@@ -171,7 +184,7 @@ export async function putResult(p: Project, hash: string, body: Uint8Array): Pro
 		throw error;
 	}
 	const files = JSON.stringify([...named]);
-	const [stored, , after] = await p.db.batch<{ spent: number; closed: number }>([
+	const [stored, , after] = await p.db.batch<{ spent: number; emptying: number; full: number }>([
 		p.db
 			.prepare(`INSERT INTO results (hash, body, files, db, used) SELECT ?1, ?2, ?3, ?4, ${TODAY}
 				FROM state WHERE NOT emptying AND NOT full AND requests < ?5
@@ -180,12 +193,10 @@ export async function putResult(p: Project, hash: string, body: Uint8Array): Pro
 				used = max(used, excluded.used)`)
 			.bind(hash, body, files, body.length + files.length + ROW, p.maxRequests),
 		p.db.prepare(TOUCH_FILES).bind(hash),
-		p.db.prepare("SELECT requests >= ?1 AS spent, emptying OR full AS closed FROM state").bind(p.maxRequests),
+		p.db.prepare("SELECT requests >= ?1 AS spent, emptying, full FROM state").bind(p.maxRequests),
 	]);
 	if (stored.meta.changes) return { status: 200, outcome: "stored", from: "d1" };
-	const { spent, closed } = after.results[0];
-	if (spent) return SPENT;
-	return closed ? CLOSED : missing;
+	return refusal(after.results[0], missing);
 }
 
 export async function getResult(p: Project, hash: string): Promise<Answer> {

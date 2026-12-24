@@ -330,6 +330,8 @@ const reasons = (one: Build) =>
 
 const NO_TOKEN = "401 Unauthorized: no valid token for this project, check the netrc entry for this host";
 const READ_ONLY = "403 Forbidden: this token may only read";
+const SPENT =
+	"the project's requests for this month are used up, builds go on without the cache until next month or a higher max_requests";
 
 /**
  * Bazel gave the server's `reason` once, and beside `more` it warned of nothing else. Failed transfers may
@@ -597,7 +599,7 @@ async function spent(when: "before" | "middle", breaker: boolean): Promise<strin
 	want(new Set(lookups).size === lookups.length, "no refused lookup was sent again");
 	green(one);
 	const [first, ...more] = reasons(one);
-	want(first?.includes("requests for this month are used up") && !more.length, "one warning, and it says why");
+	want(first?.includes(SPENT) && !more.length, "one warning, and it says why");
 	const stops = breaker && nine;
 	want(one.warnings.includes(CUT_OFF) === stops, "one more if the breaker opens");
 	if (stops) want(refused.length < 50, `the breaker stops Bazel, but ${refused.length} were refused`);

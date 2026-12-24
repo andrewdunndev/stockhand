@@ -61,9 +61,11 @@ build:
 Limits:
 
 - `max_bytes` (30 GB), `max_puts` (300,000 large uploads a month) and `max_requests`
-  (3 million a month) can stand in a project's JSON. Past `max_requests` the cache
-  answers 507 and builds go on without it, until the next month or a number above the
-  count in the timer's log line. The count is a sample, right to a few percent.
+  (3 million a month) can stand in a project's JSON. Past one, an upload gets a
+  507 that says which limit it was and when it ends, and what is stored is still served.
+  Past `max_requests` lookups get it too, and builds go on without the cache until the next
+  month or a number above the count in the timer's log line. That count is a sample, right
+  to a few percent.
 - Cloudflare's paid plan includes 10 million requests a month for the whole account. Keep
   the sum of all projects' `max_requests` below that, less what your other Workers use.
 - A refused request is still billed, about $0.32 a million, and so is one without a
@@ -72,7 +74,7 @@ Limits:
   after about a dozen errors. The price: any dozen early errors cost that build the cache.
   This needs Bazel 9. Bazel 8 takes the flag, but goes on asking after a refusal.
 - A refused build stays green and warns once with the reason: no valid token, a token that
-  may only read, or the month's requests used up. Bazel 9 adds a line when it stops asking.
+  may only read, or the limit that was reached. Bazel 9 adds a line when it stops asking.
   Bazel 8 may add a few lists of failed transfers that repeat the reason; that a
   token may only read is said only there. A netrc file that Bazel cannot read, or a token
   that expires in mid-build, ends the same way.

@@ -315,6 +315,39 @@ describe("midnight inside the batch that touches a result", () => {
 });
 
 describe("caps", () => {
+	it.each([
+		["emptying = 1, full = 1, puts = 9", ["is being emptied", "is being emptied", "is being emptied"]],
+		["full = 1, puts = 9", ["is full,", "is full,", "is full,"]],
+		["puts = 9, bytes = 90000", ["stored", "higher max_puts", "stored"]],
+		["bytes = 90000", ["stored", "max_bytes is higher", "stored"]],
+	])("says what refused a small file, a large one and a result: %s", async (columns, reasons) => {
+		Object.assign(config, { max_bytes: 100_000, max_puts: 9 });
+		await db.exec(`UPDATE state SET ${columns}`);
+		const [a, b] = [small("a"), large("b")];
+		const answers = [
+			await put(`cas/${await sha256(a)}`, a),
+			await put(`cas/${await sha256(b)}`, b),
+			await put(`ac/${ACTION}`, actionResult([])),
+		];
+		expect(answers.map(({ status }) => status)).toEqual(reasons.map((reason) => (reason === "stored" ? 200 : 507)));
+		const told = log.mock.calls.map(([line]: unknown[]) => JSON.parse(String(line)).outcome);
+		expect(told).toEqual(reasons.map((reason) => expect.stringContaining(reason)));
+	});
+
+	it("says that an emptying began while a large file was on its way", async () => {
+		const bytes = large("late");
+		env.BUCKET_ONE = {
+			put: async (...args: Parameters<R2Bucket["put"]>) => {
+				await db.exec("UPDATE state SET emptying = 1");
+				return bucket.put(...args);
+			},
+			delete: (key: string) => bucket.delete(key),
+		};
+		const response = await put(`cas/${await sha256(bytes)}`, bytes);
+		expect([response.status, await response.text()]).toEqual([507, expect.stringContaining("is being emptied")]);
+		expect(await keys()).toEqual([]);
+	});
+
 	it("refuses a large file over max_bytes, and one over max_puts until the month ends", async () => {
 		Object.assign(config, { max_bytes: 50_000, max_puts: 3 });
 		await store(large("1"));
@@ -436,8 +469,11 @@ describe("the month's requests", () => {
 			await put(`ac/${ACTION}`, actionResult([b], [dir])),
 		];
 		expect(refused.map(({ status }) => status)).toEqual(refused.map(() => 507));
-		expect(await refused[0].text()).toBe(
-			"the project's requests for this month are used up, builds go on without the cache\n",
+		const texts = await Promise.all(refused.map((response) => response.text()));
+		expect(new Set(texts)).toEqual(
+			new Set([
+				"the project's requests for this month are used up, builds go on without the cache until next month or a higher max_requests\n",
+			]),
 		);
 		expect(touched).not.toHaveBeenCalled();
 		const after = [await db.prepare("SELECT * FROM files").all(), await db.prepare("SELECT * FROM results").all()];
