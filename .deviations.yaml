@@ -1,0 +1,30 @@
+- standard: repository
+  assertion: file-exists:avatar.svg
+  reason: |
+    No brand artwork yet: the project is a scaffold and not usable. Remove this
+    entry when the artwork lands.
+  owner: andrew@dunn.dev
+- standard: repository
+  assertion: file-exists:hero.svg
+  reason: |
+    No brand artwork yet: the project is a scaffold and not usable. Remove this
+    entry when the artwork lands.
+  owner: andrew@dunn.dev
+- standard: repository
+  assertion: file-exists:favicon.svg
+  reason: |
+    No brand artwork yet: the project is a scaffold and not usable. Remove this
+    entry when the artwork lands.
+  owner: andrew@dunn.dev
+- standard: repository
+  assertion: file-exists:brand.png
+  reason: |
+    No brand artwork yet: the project is a scaffold and not usable. Remove this
+    entry when the artwork lands.
+  owner: andrew@dunn.dev
+- standard: repository
+  assertion: file-contains:README.md
+  reason: |
+    No brand artwork yet: the project is a scaffold and not usable. Remove this
+    entry when the artwork lands.
+  owner: andrew@dunn.dev

@@ -1,0 +1,63 @@
+default:
+  interruptible: true
+  tags: [anvil]
+
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+stages:
+  - lint
+  - test
+  - verdict
+  - automerge-gate
+
+include:
+  - component: gitlab.com/dunn.dev/pipeline/reference-check@6.2.0
+    inputs:
+      reference_ref: main
+      fail_on_violation: true
+  - component: gitlab.com/dunn.dev/pipeline/osv-verdict@6.2.0
+  - component: gitlab.com/dunn.dev/pipeline/pin-audit@6.2.0
+  - component: gitlab.com/dunn.dev/pipeline/automerge-gate@6.2.0
+    inputs:
+      stage: automerge-gate
+      required-checks: "osv"
+
+.node:
+  image: node:26.15.1@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21
+  variables:
+    npm_config_cache: $CI_PROJECT_DIR/.npm
+    WRANGLER_SEND_METRICS: "false"
+  cache:
+    key:
+      files:
+        - package-lock.json
+    paths:
+      - .npm/
+    policy: pull
+  before_script:
+    - npm ci --ignore-scripts --prefer-offline
+
+lint:
+  extends: .node
+  stage: lint
+  script:
+    - npm run lint
+
+typecheck:
+  extends: .node
+  stage: lint
+  script:
+    - npm run typecheck
+
+test:
+  extends: .node
+  stage: test
+  cache:
+    policy: pull-push
+  script:
+    - npm test
