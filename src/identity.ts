@@ -1,5 +1,6 @@
 import { createLocalJWKSet, errors, type JWTPayload, type JWTVerifyGetKey, jwtVerify } from "jose";
 import { sha256 } from "./cache";
+import type { CiRule, Config } from "./config";
 
 const GITLAB = "https://gitlab.com";
 /** Without all of these, a tag, a merge request, a fork or a pipeline started by hand could write. */
@@ -10,24 +11,16 @@ const KEYS_TIMEOUT = 5000;
 const KEYS_AT_ONCE = 4;
 const KEYS_LOOK = 100;
 
-/** A CI job gets `access` when its ID token has every one of `claims`. */
-export interface CiRule {
-	issuer: string;
-	claims: Record<string, string>;
-	access: "read" | "write";
-}
-
-export interface Config {
-	max_bytes?: number;
-	max_puts?: number;
-	max_requests?: number;
-	readers?: { name: string; sha256: string }[];
-	ci_rules?: CiRule[];
-}
-
 export interface Identity {
+	/** For the log. */
 	name: string;
 	access: "read" | "write";
+	/** Whose day its requests count in: a reader, a farm member, or `ci` for any other job. */
+	who: string;
+	/** The farm member who writes, or ''. */
+	writer: string;
+	maxRequestsDay?: number;
+	maxRowsDay?: number;
 }
 
 /** `audience` is what an ID token for this project must be made for, null if the Worker does not know its host. */
@@ -39,15 +32,23 @@ export const identify: Identify = async (request, config, audience) => {
 	if (!token) return null;
 	const hash = await sha256(new TextEncoder().encode(token));
 	const reader = config.readers?.find((reader) => reader.sha256 === hash);
-	if (reader) return { name: reader.name, access: "read" };
-	return config.ci_rules ? identifyJob(token, config.ci_rules, audience) : null;
+	if (reader) {
+		const { name, max_requests_day: maxRequestsDay } = reader;
+		return { name, access: "read", who: name, writer: "", maxRequestsDay };
+	}
+	return config.ci_rules ? identifyJob(token, config.ci_rules, config.farm, audience) : null;
 };
 
 /** The mistakes already logged: once is enough, and strangers could ask for more. */
 const told = new Set<string>();
 
 /** The only place that may answer "write". */
-async function identifyJob(token: string, rules: CiRule[], audience: string | null): Promise<Identity | null> {
+async function identifyJob(
+	token: string,
+	rules: CiRule[],
+	farm: Config["farm"],
+	audience: string | null,
+): Promise<Identity | null> {
 	const wrong = audience ? rules.map(mistake).find(Boolean) : "set HOST to this Worker's host name";
 	if (wrong) {
 		const error = `CI is refused for ${audience ?? "every project"}: ${wrong}`;
@@ -60,7 +61,15 @@ async function identifyJob(token: string, rules: CiRule[], audience: string | nu
 	if (claims?.aud !== audience) return null;
 	const matches = rules.filter((rule) => Object.entries(rule.claims).every(([name, value]) => claims[name] === value));
 	if (!matches.length) return null;
-	return { name: `job ${claims.job_id}`, access: matches.some(({ access }) => access === "write") ? "write" : "read" };
+	// GitLab sends this ID as a number, unlike all others.
+	const runner = claims.runner_environment === "self-hosted" ? (claims.runner_id as number) : Number.NaN;
+	const member = farm?.find(({ runners }) => runners.includes(runner));
+	const writes = matches.some(({ access }) => access === "write") && (!farm || member);
+	return {
+		...{ name: `job ${claims.job_id}`, access: writes ? "write" : "read" },
+		...{ who: member?.member ?? "ci", writer: member?.member ?? "" },
+		...{ maxRequestsDay: member?.max_requests_day, maxRowsDay: member?.max_rows_day },
+	};
 }
 
 /** What is wrong with a rule. A mistake must never make a rule wider. */

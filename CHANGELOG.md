@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.0
+
+Run the `migrations` line of the [upgrade](README.md#upgrade) before you deploy. Everything stored stays.
+
+- The first result for an action stays. Until now, a later one replaced it.
+- `max_rows`: a monthly limit on the rows written to D1, 5 million by default. A project with more than
+  about 80,000 files in daily use needs a higher number.
+- `max_requests`, `max_rows` and `max_puts` also hold for each day, at a tenth of the month. If one
+  day of yours needs more, raise the number before you upgrade.
+- `max_requests_day` for one reader.
+- `farm`: only jobs on listed runners write, each result keeps its writer, and results of two members
+  for the same action are compared.
+- `removed`: the results of a farm member are no longer served, and are deleted.
+- `GET /<project>/usage`: what is used beside its limits, today's use by person, and an estimate of the
+  cost.
+- Answers have `X-Stockhand-Epoch`, and results `X-Stockhand-Writer` and `X-Stockhand-Confirmed`.
+- An unknown key inside a reader is now an error, and a reader cannot be named `*` or `ci`.
+- `projects_over_budget` in `/healthz` and `over_budget` in the log also count `max_rows`.
+- How to keep strangers off the bill with a rule in front of the Worker.
+
 ## 0.1.0
 
 - Files and results over Bazel's HTTP protocol, per project, with read tokens.

@@ -13,7 +13,8 @@ import {
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Env, serve } from "../src/app";
 import { sha256 } from "../src/cache";
-import type { CiRule, Config, Identify } from "../src/identity";
+import type { CiRule, Config } from "../src/config";
+import type { Identify } from "../src/identity";
 import { actionResult } from "./messages";
 
 const stores = testEnv as unknown as {
@@ -62,6 +63,8 @@ beforeEach(async () => {
 	env = { ...stores, HOST: "cache.test", PROJECT_ONE: config, PROJECT_TWO: config };
 	keys = vi.fn<typeof fetch>(async () => Response.json({ keys: [jwk] }));
 	vi.stubGlobal("fetch", keys);
+	// Nothing is counted by chance, only what a test asks for.
+	vi.spyOn(Math, "random").mockReturnValue(0.9999);
 	log = vi.spyOn(console, "log").mockImplementation(() => {});
 	errors = vi.spyOn(console, "error").mockImplementation(() => {});
 	// A new copy has no keys in memory.
@@ -157,6 +160,61 @@ describe("a CI job's ID token", () => {
 		config.ci_rules = [read, write];
 		expect(await send(main)).toBe(200);
 		expect(await count()).toBe(1);
+	});
+
+	it("gives a reader's own limit on requests a day", async () => {
+		const hash = await sha256(new TextEncoder().encode("ann's token"));
+		config.readers = [{ name: "ann", sha256: hash, max_requests_day: 5 }];
+		const headers = { Authorization: `Basic ${btoa("ann:ann's token")}` };
+		const request = new Request("https://cache.test/one/usage", { headers });
+		expect(await identify(request, config, null)).toMatchObject({ who: "ann", maxRequestsDay: 5 });
+	});
+
+	describe("with a farm", () => {
+		/** As GitLab sends it: the runner's ID is a number, all other IDs are strings. */
+		const ON = { runner_id: 201, runner_environment: "self-hosted" };
+		const who = async (password: string) => {
+			const request = new Request("https://cache.test/one/usage", {
+				headers: { Authorization: `Basic ${btoa(`ci:${password}`)}` },
+			});
+			return identify(request, config, "https://cache.test/one");
+		};
+		beforeEach(() => {
+			config.farm = [
+				{ member: "ann", runners: [200, 201], max_requests_day: 5, max_rows_day: 6 },
+				{ member: "bob", runners: [300] },
+			];
+		});
+
+		it("lets main write on a member's runner, and counts for that member", async () => {
+			const password = await token(ON);
+			expect(await put(password)).toBe(200);
+			expect(await who(password)).toEqual({
+				...{ name: "job 7", access: "write", who: "ann", writer: "ann", maxRequestsDay: 5, maxRowsDay: 6 },
+			});
+			expect(await stores.DB_ONE.prepare("SELECT writer FROM files").first("writer")).toBe("ann");
+		});
+
+		it.each<[string, object, string]>([
+			["another runner", { ...ON, runner_id: 202 }, "ci"],
+			["GitLab's own runner", { ...ON, runner_environment: "gitlab-hosted" }, "ci"],
+			["a runner_id that is text", { ...ON, runner_id: "201" }, "ci"],
+			["no runner_id", { runner_environment: "self-hosted" }, "ci"],
+			["no write rule that matches", { ...ON, pipeline_source: "merge_request_event" }, "ann"],
+		])("lets a job only read with %s", async (_, claims, counted) => {
+			const password = await token(claims);
+			expect(await put(password)).toBe(403);
+			expect(await stored()).toBe(0);
+			expect(await get(password)).toBe(404);
+			expect(await who(password)).toMatchObject({ access: "read", who: counted });
+		});
+
+		it("lets nobody write while it is empty, and refuses a runner without any rule", async () => {
+			config.farm = [];
+			expect(await put(await token(ON))).toBe(403);
+			config.farm = [{ member: "ann", runners: [201] }];
+			expect(await put(await token({ ...ON, project_id: "43" }))).toBe(401);
+		});
 	});
 
 	const unsigned = () => new UnsecuredJWT(payload()).encode();

@@ -22,7 +22,7 @@ export interface Told {
 	/** The Worker's clock, in seconds. */
 	now: number;
 	/** Every request in the order it arrived; status 0 while it is held or being served. */
-	seen: { method: string; path: string; status: number }[];
+	seen: { method: string; path: string; status: number; login: boolean; door: string | null }[];
 }
 
 // GitLab's keys come from a stand-in, since nobody else can sign with the real ones.
@@ -60,7 +60,9 @@ export default {
 		if (pathname === "/test") {
 			return Response.json(await tell(await request.json(), env.DB_DEMO as D1Database, env.BUCKET_DEMO as R2Bucket));
 		}
-		const one = { method: request.method, path: pathname, status: 0 };
+		const { headers, method } = request;
+		// Whether it brought a login, and the header that a rule in front of the Worker would look for.
+		const one = { method, path: pathname, status: 0, login: headers.has("Authorization"), door: headers.get("x-door") };
 		const place = seen.push(one);
 		while (place > (plan.hold ?? Number.POSITIVE_INFINITY)) await new Promise((resolve) => setTimeout(resolve, 20));
 		const response = await serve(request, env, ctx, identify, () => (plan.count ? 0 : 1));

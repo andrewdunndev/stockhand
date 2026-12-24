@@ -21,6 +21,8 @@ interface Task {
 	paused: () => void;
 	slow: boolean;
 	faulted: boolean;
+	/** Its last request met a limit on requests with a tenth on top. */
+	over: boolean;
 	/** When this task's request stored an object that may still wait for its row. */
 	stored?: number;
 }
@@ -41,13 +43,22 @@ interface Store {
 	epoch: number;
 	/** Every row's day of last use, as of the last call. */
 	used: Map<string, number>;
+	/** Every result's writer and content, as of the last call. */
+	results: Map<string, { writer: string; body: string }>;
 	emptying: boolean;
-	/** The month's requests, as of the last call, and how many are allowed. */
-	requests: number;
-	limit: number;
+	/** What is used, as of the last call: `usage` by who and day. */
+	state: { requests: number; rows: number };
+	usage: Map<string, { requests: number; rows: number }>;
+	limits: { max_requests: number; max_rows: number; max_puts: number };
+	/** Now, and at any time in this seed. */
+	removed: string[];
+	everRemoved: Set<string>;
 }
 
-const write: Identify = async () => ({ name: "test", access: "write" });
+/** The farm. Bob has less of a day than the project. */
+const MEMBERS = ["ann", "bob"];
+const BOBS_DAY = 4000;
+const TALLIES = /^(UPDATE state SET requests = |INSERT INTO usage )/;
 
 async function createStore(name: string): Promise<Store> {
 	const db = (testEnv as unknown as Record<string, D1Database>)[`RACE_DB_${name.toUpperCase()}`];
@@ -70,8 +81,10 @@ async function createStore(name: string): Promise<Store> {
 	const actions: string[] = [];
 	for (let i = 0; i < 10; i++) actions.push(await sha256(new TextEncoder().encode(`${name} action ${i}`)));
 	return {
-		...{ name, db, files, hashes: plain, trees, actions, epoch: 0, emptying: false, requests: 0, limit: 0 },
-		...{ bucket: new Map(), bodies: new Map(), promised: new Map(), used: new Map() },
+		...{ name, db, files, hashes: plain, trees, actions, epoch: 0, emptying: false, removed: [] },
+		...{ bucket: new Map(), bodies: new Map(), promised: new Map(), used: new Map(), results: new Map() },
+		...{ state: { requests: 0, rows: 0 }, usage: new Map(), everRemoved: new Set() },
+		limits: { max_requests: 0, max_rows: 0, max_puts: 0 },
 	};
 }
 let stores: Promise<Store[]> | undefined;
@@ -123,8 +136,19 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 		return result;
 	}
 
-	/** Runs statements as one batch of the real D1, moving its clock between them. */
-	async function batch(store: Store, statements: Statement[]): Promise<D1Result[]> {
+	/** Whether `who` has used up the month, the project's day or their own, on requests or rows, at any of `times`. */
+	function isOver(store: Store, column: "requests" | "rows", who: string, times: number[], factor = 1): boolean {
+		const month = store.limits[`max_${column}`];
+		const day = (name: string, time: number) => store.usage.get(`${name} ${Math.floor(time / DAY)}`)?.[column] ?? 0;
+		return (
+			store.state[column] >= Math.floor(month * factor) ||
+			times.some((time) => day("*", time) >= Math.floor((month / 10) * factor)) ||
+			(who === "bob" && times.some((time) => day(who, time) >= Math.floor(BOBS_DAY * factor)))
+		);
+	}
+
+	/** Runs statements as one batch of the real D1, moving its clock between them. A client's comes with who it is. */
+	async function batch(store: Store, statements: Statement[], task?: Task, who?: string): Promise<D1Result[]> {
 		const times = statements.map(() => now);
 		if (statements.length > 1 && !calm && chance(0.05)) {
 			const midnight = (Math.floor(now / DAY) + 1) * DAY;
@@ -145,16 +169,32 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 				args.length ? statement.bind(...args) : statement,
 			];
 		});
-		return (await store.db.batch(real)).filter((_, i) => i % 2 === 1);
+		const results = (await store.db.batch(real)).filter((_, i) => i % 2 === 1);
+		if (task && who) {
+			task.over ||= isOver(store, "requests", who, times, 1.1);
+			for (const [i, { meta }] of results.entries()) {
+				if (!meta.changes || TALLIES.test(statements[i].sql)) continue;
+				// A touch of files follows its result, whose own time decided.
+				if (/^UPDATE files SET (?!.*hash = \?2)/s.test(statements[i].sql)) continue;
+				const { sql } = statements[i];
+				if (isOver(store, "rows", who, [times[i]])) fail(`a client wrote past the limit on rows: ${sql}`);
+				// An object that is there already may still get its row.
+				if (sql.startsWith("INSERT INTO files (hash, key")) continue;
+				const factor = sql.startsWith("DELETE") ? 1.1 : 1;
+				if (isOver(store, "requests", who, [times[i]], factor)) fail(`a client wrote past the requests: ${sql}`);
+			}
+		}
+		return results;
 	}
 
 	async function check(store: Store): Promise<void> {
-		const [broken, files, results, state] = await store.db.batch<Record<string, unknown>>([
+		const [broken, files, results, state, usage] = await store.db.batch<Record<string, unknown>>([
 			store.db.prepare(`SELECT 1 FROM results r, json_each(r.files) j LEFT JOIN files f ON f.hash = j.value
 				WHERE f.hash IS NULL OR f.used < r.used LIMIT 1`),
 			store.db.prepare("SELECT hash, key, used FROM files"),
-			store.db.prepare("SELECT hash, used FROM results"),
-			store.db.prepare("SELECT emptying, requests FROM state"),
+			store.db.prepare("SELECT hash, used, writer, hex(body) AS body FROM results"),
+			store.db.prepare("SELECT * FROM state"),
+			store.db.prepare("SELECT * FROM usage"),
 		]);
 		if (broken.results.length) fail("a result names a file that is gone or older than itself");
 		const present = new Map([...files.results, ...results.results].map((row) => [String(row.hash), Number(row.used)]));
@@ -163,12 +203,24 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 		} else {
 			const young = Math.floor(latest / DAY) - 1;
 			for (const [hash, used] of store.used) {
+				if (store.everRemoved.has(store.results.get(hash)?.writer ?? "")) continue;
 				if (used >= young && !present.has(hash)) fail("a row went within 2 days of its last use");
 			}
 		}
 		store.used = present;
+		const after = new Map(results.results.map((row) => [String(row.hash), row as { writer: string; body: string }]));
+		for (const [hash, { writer, body }] of store.results) {
+			const other = after.get(hash);
+			if (other && other.body !== body && !store.everRemoved.has(writer)) fail("a later result replaced the first");
+		}
+		store.results = after;
 		store.emptying = Boolean(state.results[0].emptying);
-		store.requests = Number(state.results[0].requests);
+		store.state = state.results[0] as Store["state"];
+		store.usage = new Map(usage.results.map((row) => [`${row.who} ${row.day}`, row as Store["state"]]));
+		const { puts, puts_today, objects } = state.results[0] as Record<string, number>;
+		if (puts > store.limits.max_puts) fail("more large uploads than a month allows");
+		if (puts_today > store.limits.max_puts / 10) fail("more large uploads than a day allows");
+		if (objects < 0) fail("fewer than no objects");
 		if (store.emptying) {
 			store.promised.clear();
 			store.epoch++;
@@ -183,8 +235,8 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 		}
 	}
 
-	function database(task: Task, store: Store): D1Database {
-		const run = (statements: Statement[]) => call(task, store, () => batch(store, statements));
+	function database(task: Task, store: Store, who?: string): D1Database {
+		const run = (statements: Statement[]) => call(task, store, () => batch(store, statements, task, who));
 		const prepare = (sql: string, args: unknown[] = []) => {
 			const one = async () => (await run([{ sql, args }]))[0];
 			const first = async () => (await one()).results[0] ?? null;
@@ -227,13 +279,14 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 		} as unknown as R2Bucket;
 	}
 
-	function bindings(task: Task): App.Env {
+	/** For the timer, or for the request of a client `who`. */
+	function bindings(task: Task, who?: string): App.Env {
 		return Object.fromEntries(
 			all.flatMap((store) => {
 				const name = store.name.toUpperCase();
 				return [
-					[`PROJECT_${name}`, { max_bytes: 150_000, max_puts: 400, max_requests: store.limit }],
-					[`DB_${name}`, database(task, store)],
+					[`PROJECT_${name}`, { max_bytes: 150_000, ...store.limits, removed: [...store.removed] }],
+					[`DB_${name}`, database(task, store, who)],
 					[`BUCKET_${name}`, bucket(task, store)],
 				];
 			}),
@@ -247,7 +300,19 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 			headers: body && { "Content-Length": String(body.length) },
 		});
 		const ctx = { waitUntil() {} } as unknown as ExecutionContext;
-		const response = await app.serve(request, bindings(task), ctx, write, () => (!calm && chance(0.5) ? 0 : 1));
+		const removed = [...store.removed];
+		// Some write without a farm, as before there was one.
+		const who = pick(["ci", ...MEMBERS].filter((name) => !removed.includes(name)));
+		const identify: Identify = async () => ({
+			...{ name: "test", access: "write", who, writer: who === "ci" ? "" : who },
+			...(who === "bob" && { maxRequestsDay: BOBS_DAY, maxRowsDay: BOBS_DAY }),
+		});
+		task.over = false;
+		const response = await app.serve(request, bindings(task, who), ctx, identify, () =>
+			!calm && chance(0.5) ? 0.0001 : 1,
+		);
+		const writer = response.headers.get("X-Stockhand-Writer") ?? "";
+		if (removed.includes(writer)) fail("a result of a removed member was served or kept");
 		const bytes = new Uint8Array(await response.arrayBuffer());
 		task.stored = undefined;
 		if (response.status === 503 ? !task.faulted : ![200, 404, 409, 507].includes(response.status)) {
@@ -269,7 +334,13 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 		}
 		const body = actionResult(files, trees, String(random()));
 		store.bodies.set(body.toBase64(), needed);
-		const { status } = await send(task, store, `ac/${pick(store.actions)}`, body);
+		const action = pick(store.actions);
+		const { status } = await send(task, store, `ac/${action}`, body);
+		const sound = !task.faulted && epoch === store.epoch && now - start < DAY && !store.everRemoved.size;
+		// The clock may be set back by 2 seconds.
+		if (status === 200 && sound && !((store.used.get(action) ?? 0) >= Math.floor((start - 2) / DAY))) {
+			fail("a result was taken or kept, and is not marked as used");
+		}
 		if (status === 409 && complete && !task.faulted && epoch === store.epoch && now - start < DAY) {
 			fail("a result was refused though all its files were sent within a day");
 		}
@@ -277,17 +348,19 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 
 	/** A build that hits: the result, then its files, soon or much later. */
 	async function read(task: Task, store: Store): Promise<void> {
+		// From before the request: counting it may take long after the result was read.
+		const [until, epoch] = [now + DAY, store.epoch];
 		const result = await send(task, store, `ac/${pick(store.actions)}`);
 		if (result.status !== 200) return;
 		const files = store.bodies.get(result.bytes.toBase64());
 		if (!files) return fail("a result came back changed");
-		const [until, epoch] = [now + DAY, store.epoch];
+		if (epoch !== store.epoch) return;
 		for (const hash of files) store.promised.set(hash, until);
 		for (const hash of files) {
 			task.faulted = false;
 			const { status } = await fetchFile(task, store, hash);
 			// A tenth above the limit, files are refused too, but they must still be there.
-			if (status === 507 && store.requests >= Math.floor(store.limit * 1.1)) continue;
+			if (status === 507 && task.over) continue;
 			if (status !== 200 && !task.faulted && now < until && epoch === store.epoch) {
 				fail(`a file of a result served within a day answered ${status}`);
 			}
@@ -317,9 +390,24 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 	const empty = (task: Task, store: Store) =>
 		call(task, store, () => batch(store, [{ sql: "UPDATE state SET emptying = 1", args: [] }]));
 
-	/** Others use the cache too: from below the limit to more than a tenth above it, or back. */
-	const spend = (task: Task, store: Store) =>
-		call(task, store, () => batch(store, [{ sql: "UPDATE state SET requests = ?1", args: [1000 * (25 + below(12))] }]));
+	/** Others use the cache too: from below the limit of the month or of the day to more than a tenth above it, or back. */
+	const spend = (task: Task, store: Store) => {
+		const column = pick(["requests", "rows"] as const);
+		const used = Math.floor((store.limits[`max_${column}`] * (25 + below(12))) / 30);
+		const month = { sql: `UPDATE state SET ${column} = ?1`, args: [used] };
+		const day = {
+			sql: `INSERT INTO usage (who, day, ${column}) VALUES ('*', ?1, ?2)
+				ON CONFLICT DO UPDATE SET ${column} = excluded.${column}`,
+			args: [Math.floor(now / DAY), Math.floor(used / 10)],
+		};
+		return call(task, store, () => batch(store, [chance(0.5) ? month : day]));
+	};
+
+	/** A person removes a member, or lets them back in. */
+	function change(store: Store) {
+		store.removed = store.removed.length ? [] : [pick(MEMBERS)];
+		for (const name of store.removed) store.everRemoved.add(name);
+	}
 
 	/** Starts a task, or lets one go on, until it next waits for a store or ends. */
 	async function step(task: Task, job?: () => Promise<unknown>): Promise<void> {
@@ -338,17 +426,19 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 				});
 		});
 	}
-	const newTask = (): Task => ({ paused: () => {}, slow: chance(0.2), faulted: false });
+	const newTask = (): Task => ({ paused: () => {}, slow: chance(0.2), faulted: false, over: false });
 
 	const { log, error } = console;
 	console.log = () => {};
 	// The timer reports its errors here, and so does a read that finds an object missing.
 	console.error = (line: string) => {
-		if (!running?.faulted && !line.includes('"over_budget":true')) fail(line);
+		const expected = /"over_budget":true|"confirmed":"!"/.test(line);
+		if (!running?.faulted && !expected) fail(line);
 	};
 	try {
 		for (const store of all) {
-			for (const table of ["files", "results", "state", "clock"]) await store.db.exec(`DELETE FROM ${table}`);
+			for (const table of ["files", "results", "state", "usage", "disagreements", "clock"])
+				await store.db.exec(`DELETE FROM ${table}`);
 			await store.db.exec("INSERT INTO state DEFAULT VALUES");
 			await store.db.exec("INSERT INTO clock VALUES (0)");
 			store.bucket.clear();
@@ -357,9 +447,17 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 			store.bodies.clear();
 			store.used.clear();
 			store.emptying = false;
-			// About 60 requests here, or none of them too many.
-			store.limit = chance(0.5) ? 1e9 : 30_000;
-			store.requests = 0;
+			store.results.clear();
+			store.usage.clear();
+			store.everRemoved.clear();
+			store.removed = [];
+			store.state = { requests: 0, rows: 0 };
+			// A few dozen requests, writes and large uploads, or none of them too many.
+			store.limits = {
+				max_requests: chance(0.5) ? 1e9 : 100_000,
+				max_rows: chance(0.5) ? 1e9 : 100_000,
+				max_puts: chance(0.5) ? 1e9 : 60,
+			};
 		}
 		for (let i = 0; i < steps && !failure; i++) {
 			advance(now + (chance(0.005) ? below(4 * DAY) : chance(0.02) ? below(12 * HOUR) : below(600)));
@@ -373,6 +471,7 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 				else if (roll < 0.78) await step(task, () => trespass(task, store));
 				else if (roll < 0.8) await step(task, () => empty(task, store));
 				else if (roll < 0.83) await step(task, () => spend(task, store));
+				else if (roll < 0.84) change(store);
 				else await step(task, () => app.tick(bindings(task)));
 				continue;
 			}
@@ -393,6 +492,9 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 				.prepare("SELECT key FROM files WHERE key IS NOT NULL ORDER BY key")
 				.all<{ key: string }>();
 			if (!store.bucket.has(FOREIGN)) fail("the sweep took an object that is not the cache's");
+			if ([...store.results.values()].some(({ writer }) => store.removed.includes(writer))) {
+				fail("a removed member's results are still there after a quiet day");
+			}
 			const keys = [...store.bucket.keys()].filter((key) => key !== FOREIGN).sort();
 			if (String(results.map((row) => row.key)) !== String(keys)) fail("after a quiet day the bucket holds a stray");
 		}

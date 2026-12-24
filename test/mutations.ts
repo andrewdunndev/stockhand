@@ -9,7 +9,7 @@ const CLOCK_TOUCH = `UPDATE files SET used = \${TODAY} WHERE used < \${TODAY} AN
 export const mutations: Record<string, Edit[]> = {
 	"the minimum age is 0": [["const GRACE = 2;", "const GRACE = 0;"]],
 	"a result PUT does not count its files": [
-		["AND (SELECT count(*) FROM files WHERE hash IN (SELECT value FROM json_each(?3))) = json_array_length(?3)", ""],
+		["AND (SELECT count(*) FROM files WHERE hash IN (SELECT value FROM json_each(?4))) = json_array_length(?4)", ""],
 	],
 	"files are evicted before results": [
 		[/(\tfor \(;;\) \{\n\t\tconst \{ meta \}.*?\n\t\}\n)(\tfor \(;;\) \{\n\t\tconst \{ results.*?\n\t\}\n)/s, "$2$1"],
@@ -29,15 +29,18 @@ export const mutations: Record<string, Edit[]> = {
 	"the sweep takes what is not ours": [[".filter((object) => OUR_KEY.test(object.key))", ""]],
 	// The next two go red only when midnight falls between two statements of a batch.
 	"a result PUT touches the files first, by the clock": [
-		["const [stored, , after]", "const [, stored, after]"],
 		[
-			/(const \[, stored, after\] = await p\.db\.batch<.*?>\(\[\n)(.*?)\t\tp\.db\.prepare\(TOUCH_FILES\)\.bind\(hash\),\n/s,
-			`$1p.db.prepare(\`${CLOCK_TOUCH} (SELECT value FROM json_each(?1))\`).bind(files),\n$2`,
+			/(\t\tp\.db\n\t\t\t\.prepare\(`INSERT INTO results .*?)\t\tp\.db\.prepare\(TOUCH_FILES\)\.bind\(hash\),\n/s,
+			`p.db.prepare(\`${CLOCK_TOUCH} (SELECT value FROM json_each(?1))\`).bind(files),\n$1`,
+		],
+		[
+			'if (batch[0].meta.changes) return { status: 200, outcome: "stored"',
+			'if (batch[1].meta.changes) return { status: 200, outcome: "stored"',
 		],
 	],
 	"a result GET touches the files first, by the clock": [
 		[
-			/(\t\t\tp\.db\.prepare\(`UPDATE results.*?\n)\t\t\tp\.db\.prepare\(TOUCH_FILES\)\.bind\(hash\),\n/,
+			/(\t\t\tp\.db\.prepare\(TOUCH_RESULT\).*?\n)\t\t\tp\.db\.prepare\(TOUCH_FILES\)\.bind\(hash\),\n/,
 			`p.db.prepare(\`${CLOCK_TOUCH} (SELECT value FROM results, json_each(results.files) WHERE results.hash = ?1)\`).bind(hash),\n$1`,
 		],
 	],
@@ -48,18 +51,153 @@ export const mutations: Record<string, Edit[]> = {
 			`const TOUCH_FILES = \`${CLOCK_TOUCH} (SELECT value FROM results, json_each(results.files) WHERE results.hash = ?1)\`;`,
 		],
 	],
-	"a missing object drops a row by hash alone": [["AND key = ?2", "AND ?2 = ?2", 2]],
+	"a missing object drops a row by hash alone": [["AND key = ?3", "AND ?3 = ?3", 2]],
 	"a result PUT does not check emptying": [
-		[/(INSERT INTO results .*?FROM state WHERE) NOT emptying AND/s, "$1"],
-		["AS spent, emptying, full FROM state", "AS spent, 0 AS emptying, full FROM state"],
+		[/(INSERT INTO results .*?WHERE) NOT emptying AND/s, "$1"],
+		["if (state.emptying) return EMPTIED;", ""],
 	],
 	"a file PUT does not check emptying": [
-		["FROM state WHERE NOT emptying AND NOT full AND requests < ?4", "FROM state WHERE NOT full AND requests < ?4"],
-		["FROM state WHERE NOT emptying ON CONFLICT", "FROM state WHERE true ON CONFLICT"],
+		[
+			"WHERE NOT emptying AND NOT full AND NOT spent AND NOT no_rows ON CONFLICT",
+			"WHERE NOT full AND NOT spent AND NOT no_rows ON CONFLICT",
+		],
+		["WHERE NOT emptying AND NOT no_rows ON CONFLICT", "WHERE NOT no_rows ON CONFLICT"],
 	],
-	// Goes red only if the race crosses the limit.
-	"a file GET stops at the limit, not a tenth above": [["Math.floor(p.maxRequests * 1.1)", "p.maxRequests"]],
+
+	// The limits on rows, at each statement that a client's request runs.
+	"a file PUT touches past the limit on rows": [
+		["WHERE NOT emptying AND NOT spent AND NOT no_rows)`)", "WHERE NOT emptying AND NOT spent)`)"],
+	],
+	"a small file is stored past the limit on rows": [
+		["NOT full AND NOT spent AND NOT no_rows ON CONFLICT", "NOT full AND NOT spent ON CONFLICT"],
+	],
+	"a large file is reserved past the limit on rows": [["AND NOT no_rows AND NOT no_puts", "AND NOT no_puts"]],
+	"a large file is stored past the limit on rows": [
+		["WHERE NOT emptying AND NOT no_rows ON CONFLICT", "WHERE NOT emptying ON CONFLICT"],
+	],
+	"a result is stored past the limit on rows": [
+		["NOT spent AND NOT no_rows\n\t\t\t\tAND (SELECT", "NOT spent\n\t\t\t\tAND (SELECT"],
+	],
+	"a result is touched past the limit on rows": [
+		[`AND used < \${TODAY} AND \${MAY_WRITE}\``, `AND used < \${TODAY} AND ?1 = ?1\``],
+		["row.stale && !row.spent && !row.no_rows &&", "row.stale && !row.spent &&"],
+	],
+
+	// Each limit by itself.
+	"rows have no month": [["WHEN state.rows >= ?1 ->> 'rows' THEN 1", "WHEN 0 THEN 1"]],
+	"rows have no day": [["WHEN today.rows >= ?1 ->> 'rows_day' THEN 2", "WHEN 0 THEN 2"]],
+	"rows have no day for one member": [["WHEN mine.rows >= ?1 ->> 'my_rows' THEN 3", "WHEN 0 THEN 3"]],
+	"requests have no month": [["WHEN state.requests >= ?1 ->> 'requests' THEN 1", "WHEN 0 THEN 1"]],
+	"requests have no day": [["WHEN today.requests >= ?1 ->> 'requests_day' THEN 2", "WHEN 0 THEN 2"]],
+	"requests have no day for one member": [["WHEN mine.requests >= ?1 ->> 'my_requests' THEN 3", "WHEN 0 THEN 3"]],
+	"large uploads have no day": [["AND puts_today >= ?1 ->> 'puts_day' THEN 2", "AND 0 THEN 2"]],
+	"a new day goes on with the old day's large uploads": [
+		[`puts_today = iif(day = \${TODAY}, puts_today, 0) + 1`, "puts_today = puts_today + 1"],
+	],
+
+	// Who wrote what.
+	"a later result replaces the first": [
+		[`\n\t\t\t\tWHERE results.writer IN \${REMOVED}\``, "\n\t\t\t\tWHERE ?1 = ?1`"],
+		["if (stored.body) return", "if (stored.body && 0) return"],
+	],
+	"a removed member's result is served": [[`AND NOT emptying AND writer NOT IN \${REMOVED}\``, "AND NOT emptying`"]],
+	"the timer leaves a removed member's results": [["deleted += await removeWriters(p);", ""]],
 	"a run goes on after the emptying it served has ended": [[`AND \${EMPTYING} = ?2`, "AND ?2 = ?2", 2]],
+};
+
+/**
+ * Too rare in the race, or not about what is stored: `probe.ts` runs the other tests
+ * against each, and they must fail. Those of another file than cache.ts follow below.
+ */
+export const probes: Record<string, Edit[]> = {
+	"a file GET stops at the limit, not a tenth above": [["limits(p, 1.1), hash)\n", "limits(p), hash)\n"]],
+	"a comparison is written past the limit on rows": [
+		[`AND \${CONFIRMED} = '' AND \${MAY_WRITE}`, `AND \${CONFIRMED} = '' AND ?1 = ?1`],
+	],
+	"a disagreement is written past the limit on rows": [[`AND ?4 IS NOT NULL AND \${MAY_WRITE}`, "AND ?4 IS NOT NULL"]],
+	"a lost object's results are deleted past the limit on rows": [
+		[`WHERE value = ?2) AND \${MAY_WRITE}`, "WHERE value = ?2) AND ?1 = ?1"],
+	],
+	"a lost object's row is deleted past the limit on rows": [
+		[`AND key = ?3 AND \${MAY_WRITE}`, "AND key = ?3 AND ?1 = ?1"],
+	],
+	"a lost object's row goes before a result that names it": [
+		["\n\t\t\t\t\tAND NOT EXISTS (SELECT 1 FROM results, json_each(results.files) WHERE value = ?2)", ""],
+	],
+	"a result whose files could not be touched is served": [
+		["if (stale && no_rows) return STALE[no_rows - 1];\n\tif (!body || stale)", "if (!body)"],
+	],
+	"a file that could not be touched counts as kept": [
+		["if (fresh.results.length || touched.meta.changes) return", "if (fresh || touched) return"],
+	],
+	"large uploads have no month": [["WHEN puts >= ?1 ->> 'puts' THEN 1", "WHEN 0 THEN 1"]],
+	"a removed member's result is not replaced": [
+		[`WHERE results.writer IN \${REMOVED}\``, `WHERE 0 AND results.writer IN \${REMOVED}\``],
+	],
+	"a kept result is not touched": [
+		["if (stored.body) return", 'if (stored.body) return { status: 200, outcome: "" };\n\t\tif (stored.body) return'],
+	],
+	"a member confirms their own result": [["p.writer === writer ||", ""]],
+	"a result from before the farm is compared": [["!p.writer || !writer ||", "!p.writer ||"]],
+	"a confirmed result is compared again": [["(confirmed && confirmed !== DIFFERS)", "false"]],
+	"a difference is cleared by the next member who agrees": [
+		["if (!differs && confirmed) return known;", ""],
+		[`AND \${CONFIRMED} = '' AND`, "AND"],
+	],
+	"a result that was not compared is confirmed": [
+		[`WHERE hash = ?2 AND body = ?3 AND \${CONFIRMED}`, `WHERE hash = ?2 AND ?3 = ?3 AND \${CONFIRMED}`],
+	],
+	"a removed member's confirmation counts": [
+		[`CASE WHEN confirmed IN \${REMOVED} THEN '' ELSE confirmed END`, "confirmed"],
+	],
+	"a new month goes on with the old month's rows": [["puts = 0, requests = 0, rows = 0", "puts = 0, requests = 0"]],
+	"a small batch is always counted": [["p.random() * SAMPLE < rows", "0 < rows"]],
+	"a large batch counts as 1,000 rows": [["Math.max(rows, SAMPLE)", "SAMPLE"]],
+	"the epoch does not name who was removed": [["JSON.stringify([p.removed.toSorted(),", "JSON.stringify(["]],
+	"the epoch forgets an emptying that has ended": [["emptied = emptied + 1", "emptied = emptied"]],
+	"another day's figures stay for ever": [["DELETE FROM usage WHERE", "DELETE FROM usage WHERE 0 AND"]],
+};
+
+export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
+	"any runner may write": { file: "identity.ts", edits: [["&& (!farm || member)", ""]] },
+	"a listed runner needs no write rule": {
+		file: "identity.ts",
+		edits: [[/const writes = .*;/, "const writes = Boolean(member);"]],
+	},
+	"GitLab's own runners count as a member's": {
+		file: "identity.ts",
+		edits: [['claims.runner_environment === "self-hosted"', "true"]],
+	},
+	"an unknown key in a farm member passes": {
+		file: "config.ts",
+		edits: [['unknownKey("a farm member", one,', 'unknownKey("", {},']],
+	},
+	"an unknown key in a reader passes": {
+		file: "config.ts",
+		edits: [['unknownKey("a reader", reader,', 'unknownKey("", {},']],
+	},
+	"a name may be in farm and in removed": { file: "config.ts", edits: [["removed.includes(one.member)", "false"]] },
+	"the executable bit is not compared": {
+		file: "result.ts",
+		edits: [['number(value, 4) ? "executable" : "file"', '"file"']],
+	},
+	"the size is not compared": { file: "result.ts", edits: [[/, \$\{size\} bytes/, ""]] },
+	"inline contents are not compared": { file: "result.ts", edits: [["if (inner === 5)", "if (inner === 0)"]] },
+	"a byte order mark is not compared": { file: "result.ts", edits: [[", ignoreBOM: true", ""]] },
+	"a reader's own limit is not passed on": {
+		file: "identity.ts",
+		edits: [['who: name, writer: "", maxRequestsDay }', 'who: name, writer: "" }']],
+	},
+	"stdout is compared": {
+		file: "result.ts",
+		edits: [
+			["files.push(digestOf(value).hash);", "{ files.push(digestOf(value).hash); outputs.add(digestOf(value).hash); }"],
+		],
+	},
+	"another project is asked for its usage": {
+		file: "app.ts",
+		edits: [["if (!identity) {", 'if (!identity && kind !== "usage") {']],
+	},
 };
 
 /** Small limits, so that pages end and caps bite with a few dozen files. */
@@ -68,7 +206,20 @@ const scale: Edit[] = [
 	["const D1_CAP = 1.5e9;", "const D1_CAP = 24_000;"],
 ];
 
-/** Serves `src/*.ts?mutate=<name>` as a second copy of the source, scaled down and with that mutation. */
+function apply(name: string, code: string, edits: Edit[]): string {
+	let mutated = code;
+	for (const [find, replace, times = 1] of edits) {
+		const parts = typeof find === "string" ? mutated.split(find) : null;
+		const found = parts
+			? parts.length - 1
+			: (mutated.match(new RegExp(find, `${(find as RegExp).flags}g`))?.length ?? 0);
+		if (found !== times) throw new Error(`mutation "${name}" finds its text ${found} times, not ${times}: ${find}`);
+		mutated = parts ? parts.join(replace) : mutated.replace(find, replace);
+	}
+	return mutated;
+}
+
+/** Serves `src/*.ts?mutate=<name>` as a second copy of the source, scaled down and with that mutation. The plain copy gets the one named in PROBE. */
 export function mutate(): Plugin {
 	return {
 		name: "mutate",
@@ -76,20 +227,16 @@ export function mutate(): Plugin {
 		transform(code, id) {
 			const [path, query] = id.split("?");
 			const name = new URLSearchParams(query).get("mutate");
-			if (name === null) return;
+			if (name === null) {
+				const probe = process.env.PROBE ?? "";
+				const { file, edits } = otherProbes[probe] ?? { file: "cache.ts", edits: probes[probe] ?? [] };
+				return path.endsWith(`/src/${file}`) ? apply(probe, code, edits) : undefined;
+			}
 			if (!path.endsWith("/src/cache.ts")) {
 				return code.replace(/(from "\.\/\w+)"/g, `$1.ts?mutate=${encodeURIComponent(name)}"`);
 			}
-			let mutated = code.replace('from "./result"', `from "./result.ts?mutate=${encodeURIComponent(name)}"`);
-			for (const [find, replace, times = 1] of [...scale, ...(mutations[name] ?? [])]) {
-				const parts = typeof find === "string" ? mutated.split(find) : null;
-				const found = parts
-					? parts.length - 1
-					: (mutated.match(new RegExp(find, `${(find as RegExp).flags}g`))?.length ?? 0);
-				if (found !== times) throw new Error(`mutation "${name}" finds its text ${found} times, not ${times}: ${find}`);
-				mutated = parts ? parts.join(replace) : mutated.replace(find, replace);
-			}
-			return mutated;
+			const mutated = code.replace('from "./result"', `from "./result.ts?mutate=${encodeURIComponent(name)}"`);
+			return apply(name, mutated, [...scale, ...(mutations[name] ?? [])]);
 		},
 	};
 }

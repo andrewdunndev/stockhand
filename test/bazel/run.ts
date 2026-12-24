@@ -381,6 +381,35 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 		},
 	],
 	[
+		"9 every request has the login and the header of --remote_header, from the first on",
+		async () => {
+			const door = randomBytes(16).toString("hex");
+			// Main's job on an empty cache sends the most, a reader on a full one fetches files.
+			await empty();
+			const flag = `--remote_header=x-door=${door}`;
+			const builds = [await build(main, ["--config=main", flag]), await build(ann, [flag])];
+			for (const one of builds) {
+				green(one);
+				const [first] = one.seen;
+				want(first?.login && first.door === door, "the first request has both");
+				const bare = one.seen.filter((ask) => !ask.login || ask.door !== door);
+				want(!bare.length, `every request has both, but not ${bare.map(({ method, path }) => `${method} ${path}`)}`);
+			}
+			const kinds = [with_(builds[0], "GET", "ac"), with_(builds[0], "PUT", "cas"), with_(builds[0], "PUT", "ac")];
+			want(
+				kinds.every(({ length }) => length > 0),
+				"main looked results up and sent files and results",
+			);
+			want(with_(builds[1], "GET", "cas", 200).length > 0, "the reader got files");
+			// Bazel 8 does not send a header given with --remote_cache_header, so the docs must not name that flag.
+			const other = await build(ann, [`--remote_cache_header=x-door=${door}`]);
+			const sent = other.seen.filter((ask) => ask.door === door).length;
+			want(other.seen.length > 0, "Bazel asked");
+			want(sent === (nine ? other.seen.length : 0), `--remote_cache_header reached ${sent} of ${other.seen.length}`);
+			return `${builds.map(({ seen }) => seen.length).join(" and ")} requests, all with both`;
+		},
+	],
+	[
 		"3 the server stops in the middle of a build",
 		async () => {
 			await fill();
@@ -637,7 +666,8 @@ for (bazel of process.argv.slice(2)) {
 		let line: string;
 		try {
 			if (!alive()) await start();
-			await ask({ sql: "UPDATE state SET requests = 0" });
+			await ask({ sql: "DELETE FROM usage" });
+			await ask({ sql: "UPDATE state SET requests = 0, rows = 0, puts_today = 0" });
 			line = `green  ${name}: ${await row()}`;
 		} catch (error) {
 			red++;

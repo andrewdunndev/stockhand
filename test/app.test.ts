@@ -4,7 +4,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import pkg from "../package.json";
 import { type Env, isSampled, serve, tick } from "../src/app";
 import { sha256 } from "../src/cache";
-import type { Config, Identify } from "../src/identity";
+import type { Config } from "../src/config";
+import type { Identify } from "../src/identity";
 import worker from "../src/index";
 import { actionResult, tree } from "./messages";
 
@@ -13,6 +14,7 @@ const stores = testEnv as unknown as {
 	DB_ONE: D1Database;
 	DB_TWO: D1Database;
 	DB_NEW: D1Database;
+	DB_OLD: D1Database;
 	BUCKET_ONE: R2Bucket;
 	BUCKET_TWO: R2Bucket;
 };
@@ -30,7 +32,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
 	for (const one of [stores.DB_ONE, stores.DB_TWO]) {
-		for (const table of ["files", "results", "state"]) await one.exec(`DELETE FROM ${table}`);
+		for (const table of ["files", "results", "state", "usage", "disagreements"]) await one.exec(`DELETE FROM ${table}`);
 		await one.exec("INSERT INTO state DEFAULT VALUES");
 	}
 	for (const one of [stores.BUCKET_ONE, stores.BUCKET_TWO]) {
@@ -40,6 +42,8 @@ beforeEach(async () => {
 	config = { readers: [{ name: "ann", sha256: await sha256(text("ann's token")) }] };
 	const two: Config = { readers: [{ name: "bob", sha256: await sha256(text("bob's token")) }] };
 	env = { ...stores, PROJECT_ONE: config, PROJECT_TWO: two };
+	// Nothing is counted by chance, only what a test asks for.
+	vi.spyOn(Math, "random").mockReturnValue(0.9999);
 	log = vi.spyOn(console, "log").mockImplementation(() => {});
 	errors = vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -57,7 +61,7 @@ async function through(handle: (ctx: ExecutionContext) => Promise<Response>): Pr
 	return response;
 }
 /** As a main job would, with an identity only a test can give. */
-const writer: Identify = async () => ({ name: "main", access: "write" });
+const writer: Identify = async () => ({ name: "main", access: "write", who: "ci", writer: "" });
 const send = (request: Request) => through((ctx) => serve(request, env, ctx, writer));
 /** Through the Worker as shipped. */
 const ship = (path: string, init?: RequestInit) =>
@@ -123,8 +127,9 @@ describe("who may do what", () => {
 		expect((await ship(target, { ...init, headers: basic("ann's token") })).status).toBe(403);
 		expect((await ship(target, init)).status).toBe(401);
 		Object.assign(config, { ci_rules: [{ access: "write" }] });
-		Object.assign(config.readers?.[0] ?? {}, { access: "write" });
 		expect((await ship(target, { ...init, headers: basic("ann's token") })).status).toBe(403);
+		Object.assign(config.readers?.[0] ?? {}, { access: "write" });
+		expect((await ship(target, { ...init, headers: basic("ann's token") })).status).toBe(503);
 		expect(await hashes("files")).toEqual([]);
 	});
 
@@ -138,6 +143,8 @@ describe("who may do what", () => {
 	});
 });
 
+const ann = (runner: number) => ({ member: "ann", runners: [runner] });
+
 describe("routes", () => {
 	it.each([
 		["GET", "/", 404],
@@ -147,6 +154,9 @@ describe("routes", () => {
 		["GET", `/cas/${ACTION}`, 404],
 		["DELETE", `/one/cas/${ACTION}`, 405],
 		["HEAD", `/one/ac/${ACTION}`, 405],
+		["PUT", "/one/usage", 405],
+		["GET", "/one/usage/", 404],
+		["GET", "/usage", 404],
 	])("answers %s %s with %i", async (method, path, status) => {
 		expect((await ship(path, { method })).status).toBe(status);
 	});
@@ -169,7 +179,26 @@ describe("routes", () => {
 		["PROJECT_my_app", { readers: [] }, "must be named PROJECT_MY_APP"],
 		["PROJECT_MY_APP", '{"readers": []}', "PROJECT_MY_APP must be a JSON variable, not text"],
 		["PROJECT_MY_APP", "", "PROJECT_MY_APP must be a JSON variable, not text"],
-		["PROJECT_MY_APP", { max_byte: 1 }, "ci_rules, not max_byte"],
+		["PROJECT_MY_APP", { max_byte: 1 }, "removed, not max_byte"],
+		["PROJECT_MY_APP", { max_rows: "5" }, "PROJECT_MY_APP: max_rows must be a whole number"],
+		["PROJECT_MY_APP", { readers: {} }, "readers must be a list"],
+		["PROJECT_MY_APP", { readers: [{ name: "ann", max_request_day: 1 }] }, "max_requests_day, not max_request_day"],
+		[
+			"PROJECT_MY_APP",
+			{ readers: [{ name: "ann", max_requests_day: 0.5 }] },
+			"max_requests_day must be a whole number",
+		],
+		["PROJECT_MY_APP", { readers: [{ name: "*" }] }, "readers: * is taken"],
+		["PROJECT_MY_APP", { readers: [{ sha256: "" }] }, "readers: each needs a name"],
+		["PROJECT_MY_APP", { farm: [{ member: "ann", runner: [1] }] }, "max_rows_day, not runner"],
+		["PROJECT_MY_APP", { farm: [{ member: "ann", runners: ["1"] }] }, "must be a list of runner IDs"],
+		["PROJECT_MY_APP", { farm: [{ member: "ci", runners: [1] }] }, 'farm: \\"ci\\" cannot be a member'],
+		["PROJECT_MY_APP", { farm: [{ member: "ann", runners: [], max_rows_day: null }] }, "max_rows_day must be a whole"],
+		["PROJECT_MY_APP", { farm: [ann(1), ann(2)] }, "ann is there twice"],
+		["PROJECT_MY_APP", { farm: [ann(1), { member: "bob", runners: [1] }] }, "runner 1 is there twice"],
+		["PROJECT_MY_APP", { farm: [ann(1)], removed: ["ann"] }, "ann is in farm and in removed"],
+		["PROJECT_MY_APP", { removed: [""] }, 'removed: \\"\\" cannot be a member'],
+		["PROJECT_MY_APP", { removed: "ann" }, "removed must be a list"],
 	])("turns /healthz red and says why in the log for %s = %j", async (variable, value, reason) => {
 		env = { ...env, [variable]: value, DB_MY_APP: stores.DB_TWO, BUCKET_MY_APP: stores.BUCKET_TWO };
 		await tick(env);
@@ -345,7 +374,7 @@ describe("midnight inside the batch that touches a result", () => {
 			db.prepare(sql.replaceAll("unixepoch()", String(day * 86_400))).bind(...args);
 		const prepare = (sql: string, args: unknown[] = []) => ({
 			...{ sql, args, bind: (...args: unknown[]) => prepare(sql, args) },
-			first: () => real({ sql, args }, TODAY).first(),
+			all: () => real({ sql, args }, TODAY).all(),
 		});
 		const batch = (statements: Lazy[]) => {
 			batches++;
@@ -413,13 +442,14 @@ describe("caps", () => {
 	});
 
 	it("refuses a large file over max_bytes, and one over max_puts until the month ends", async () => {
-		Object.assign(config, { max_bytes: 50_000, max_puts: 3 });
+		Object.assign(config, { max_bytes: 50_000, max_puts: 30 });
 		await store(large("1"));
 		await store(large("2"));
 		const third = large("3");
 		expect((await put(`cas/${await sha256(third)}`, third)).status).toBe(507);
 		config.max_bytes = 100_000;
 		await store(third);
+		await db.exec("UPDATE state SET puts = 30, puts_today = 0");
 		const fourth = large("4");
 		expect((await put(`cas/${await sha256(fourth)}`, fourth)).status).toBe(507);
 		await store(large("1"));
@@ -494,7 +524,10 @@ describe("caps", () => {
 
 describe("the month's requests", () => {
 	const LIMIT = 10_000;
-	const spend = (requests: number) => db.prepare("UPDATE state SET requests = ?1").bind(requests).run();
+	const spend = async (requests: number) => {
+		await db.exec("DELETE FROM usage");
+		await db.prepare("UPDATE state SET requests = ?1").bind(requests).run();
+	};
 	const requests = async (one = db) => one.prepare("SELECT requests FROM state").first("requests");
 	const said = (status: number) =>
 		log.mock.calls.filter(([line]: unknown[]) => JSON.parse(String(line)).status === status);
@@ -567,10 +600,14 @@ describe("the month's requests", () => {
 	});
 
 	it("serves a chosen request though its count cannot be written, and logs that", async () => {
-		const down = { bind: () => ({ run: () => Promise.reject(new Error("no count")) }) };
+		const broken = {} as D1PreparedStatement;
+		const down = { bind: () => broken };
 		env.DB_ONE = {
 			prepare: (sql: string) => (sql.includes("requests + ?1") ? down : db.prepare(sql)),
-			batch: (statements: D1PreparedStatement[]) => db.batch(statements),
+			batch: async (all: D1PreparedStatement[]) => {
+				if (all.includes(broken)) throw new Error("no count");
+				return db.batch(all);
+			},
 		};
 		const file = await store(small("a"));
 		expect((await roll(0, `one/cas/${file}`)).status).toBe(200);
@@ -650,6 +687,457 @@ describe("the month's requests", () => {
 		expect(line).toMatchObject({ project: "one", requests: LIMIT, max_requests: LIMIT, over_budget: true });
 		const health = await ship("/healthz");
 		expect([health.status, await health.json()]).toEqual([200, expect.objectContaining({ projects_over_budget: 1 })]);
+	});
+});
+
+/** Sends as someone in a farm, or as a reader. */
+const as =
+	(who: string, writer = who, more = {}): Identify =>
+	async () => ({ name: `job of ${who}`, access: "write", who, writer, ...more });
+/** With the chance fixed: 0 always counts, 1 only what is counted for certain. */
+const ask = (path: string, who: Identify, body?: Uint8Array<ArrayBuffer>, chance = 1) => {
+	const headers = body && { "Content-Length": String(body.length) };
+	const request = new Request(`https://cache.test/${path}`, { method: body ? "PUT" : "GET", body, headers });
+	return through((ctx) => serve(request, env, ctx, who, () => chance));
+};
+const told = async (response: Response) => [response.status, await response.text()];
+const lines = async (table = "usage") => (await db.prepare(`SELECT * FROM ${table}`).all()).results;
+
+describe("the limits of a month and of a day", () => {
+	const MONTH = "UPDATE state SET";
+	const day = (who: string, column: string, number: number) =>
+		db
+			.prepare(`INSERT INTO usage (who, day, ${column}) VALUES (?1, ${DAYS}, ?2)
+				ON CONFLICT DO UPDATE SET ${column} = excluded.${column}`)
+			.bind(who, number)
+			.run();
+	const bob = as("bob", "bob", { maxRequestsDay: 50, maxRowsDay: 60 });
+	beforeEach(() => {
+		Object.assign(config, { max_requests: 1000, max_rows: 2000 });
+	});
+
+	it.each([
+		["this month's writes", () => db.exec(`${MONTH} rows = 2000`), "writes for this month .* higher max_rows"],
+		["today's writes", () => day("*", "rows", 200), "writes for today .* higher max_rows"],
+		["their own writes of today", () => day("bob", "rows", 60), "your .* writes for today .* higher max_rows_day"],
+	])("stops everything that writes when %s are used up", async (_, use, reason) => {
+		const [old, now] = [await store(small("old")), await store(large("now"))];
+		await put(`ac/${ACTION}`, actionResult([old]));
+		const alone = await store(large("alone"));
+		await ask(`one/ac/${OTHER}`, as("ann"), actionResult([now]));
+		await age("files", old, 5);
+		await age("results", ACTION, 5);
+		await use();
+		const all = async () => [await lines("files"), await lines("results"), await lines("disagreements"), await state()];
+		const before = await all();
+		const [small2, large2] = [small("new"), large("new")];
+		const refused = [
+			await ask(`one/cas/${old}`, bob, small("old")),
+			await ask(`one/cas/${await sha256(small2)}`, bob, small2),
+			await ask(`one/cas/${await sha256(large2)}`, bob, large2),
+			await ask(`one/ac/${"c".repeat(64)}`, bob, actionResult([now])),
+			await ask(`one/ac/${ACTION}`, bob, actionResult([old])),
+			await ask(`one/ac/${ACTION}`, bob),
+		];
+		for (const [i, response] of refused.entries()) {
+			const text = expect.stringMatching(
+				new RegExp(
+					i < 4 ? `^${reason.startsWith("your") ? "" : "the .*"}${reason}` : `^the result is stored, but .*${reason}`,
+				),
+			);
+			expect(await told(response)).toEqual([507, text]);
+		}
+		// What needs no write goes on.
+		for (const path of [`ac/${OTHER}`, `cas/${old}`, `cas/${now}`]) {
+			expect((await ask(`one/${path}`, bob)).status).toBe(200);
+		}
+		expect((await ask(`one/cas/${now}`, bob, large("now"))).status).toBe(200);
+		for (const files of [[now], [old]]) {
+			expect((await ask(`one/ac/${OTHER}`, bob, actionResult(files))).status).toBe(200);
+		}
+		// A lost object's row stays, and that ends too.
+		await bucket.delete(await keys());
+		for (const lost of [now, alone]) expect((await ask(`one/cas/${lost}`, bob)).status).toBe(404);
+		expect(await all()).toEqual(before);
+	});
+
+	it("keeps a lost object's row when midnight opens the limit only after its results had to stay", async () => {
+		const file = await store(large("lost"));
+		await put(`ac/${ACTION}`, actionResult([file]));
+		await bucket.delete(await keys());
+		await day("*", "rows", 200);
+		env.DB_ONE = {
+			prepare: (sql: string) =>
+				db.prepare(sql.startsWith("DELETE FROM files") ? sql.replaceAll("unixepoch()", "(unixepoch() + 86400)") : sql),
+			batch: (statements: D1PreparedStatement[]) => db.batch(statements),
+		};
+		expect((await get(`cas/${file}`)).status).toBe(404);
+		expect([await hashes("results"), await hashes("files")]).toEqual([[ACTION], [file]]);
+	});
+
+	it("opens for writes in a new month", async () => {
+		await db.exec(`${MONTH} rows = 2000`);
+		const path = `cas/${await sha256(small("a"))}`;
+		expect((await put(path, small("a"))).status).toBe(507);
+		await db.exec(`${MONTH} month = '2020-01'`);
+		await tick(env);
+		expect((await put(path, small("a"))).status).toBe(200);
+	});
+
+	it("still lets the hourly run delete, and opens on another day", async () => {
+		const old = await store(small("old"));
+		await day("*", "rows", 200);
+		await db.exec("UPDATE state SET emptying = 1");
+		await tick(env);
+		expect(await hashes("files")).toEqual([]);
+		expect((await put(`cas/${old}`, small("old"))).status).toBe(507);
+		await db.exec("UPDATE usage SET day = day - 1");
+		expect((await put(`cas/${old}`, small("old"))).status).toBe(200);
+	});
+
+	it.each([
+		["today's requests", "*", 100, "the project's requests for today .* higher max_requests"],
+		["their own requests of today", "bob", 50, "your requests for today .* higher max_requests_day"],
+	])("stops at %s, but serves files for a tenth more", async (_, who, number, reason) => {
+		const file = await store(small("a"));
+		await put(`ac/${ACTION}`, actionResult([file]));
+		await day(who, "requests", number - 1);
+		expect((await ask(`one/ac/${ACTION}`, bob)).status).toBe(200);
+		await day(who, "requests", number);
+		const text = expect.stringMatching(new RegExp(`^${reason}`));
+		expect(await told(await ask(`one/ac/${ACTION}`, bob))).toEqual([507, text]);
+		expect(await told(await ask(`one/cas/${file}`, bob, small("a")))).toEqual([507, text]);
+		expect((await ask(`one/cas/${file}`, bob)).status).toBe(200);
+		await day(who, "requests", number * 1.1);
+		expect(await told(await ask(`one/cas/${file}`, bob))).toEqual([507, text]);
+		// Another caller has a day of their own, and only that.
+		expect((await get(`cas/${file}`)).status).toBe(who === "*" ? 507 : 200);
+	});
+
+	it("allows a tenth of max_puts a day, counted exactly, and all of max_bytes", async () => {
+		Object.assign(config, { max_puts: 20, max_bytes: 40_000 });
+		await store(large("1"));
+		await store(large("1"));
+		await store(large("2"));
+		const third = large("3");
+		const path = `cas/${await sha256(third)}`;
+		config.max_bytes = 100_000;
+		expect(await told(await put(path, third))).toEqual([507, expect.stringContaining("large uploads for today")]);
+		await db.exec("UPDATE state SET day = day - 1");
+		await store(third);
+		expect(await state()).toMatchObject({ puts: 3, puts_today: 1, objects: 3 });
+	});
+
+	it("deletes a member's day and the disagreements when they are 90 days old", async () => {
+		for (const days of [89, 91]) {
+			await db.exec(`INSERT INTO usage (who, day) VALUES ('*', ${DAYS} - ${days})`);
+			await db.exec(`INSERT INTO disagreements VALUES ('${days}', 'bob', 'ann', '', '[]', ${DAYS} - ${days})`);
+		}
+		await tick(env);
+		expect([(await lines()).length, (await lines("disagreements")).map(({ hash }) => hash)]).toEqual([1, ["89"]]);
+	});
+});
+
+describe("counting written rows", () => {
+	const rows = async () => (await state())?.rows;
+	/** Asks with the chance just below and just at `billed` in 1,000. */
+	async function counts(billed: number, deed: (chance: number) => Promise<Response>) {
+		await db.exec("UPDATE state SET rows = 0");
+		expect((await deed(billed / 1000)).status).toBe(200);
+		expect(await rows()).toBe(0);
+		expect((await deed((billed - 0.5) / 1000)).status).toBe(200);
+		expect(await rows()).toBe(1000);
+	}
+	const send = (path: string, chance: number, body?: Uint8Array<ArrayBuffer>) =>
+		ask(`one/${path}`, as("bob"), body, chance);
+
+	it("takes a batch by the rows that D1 bills: 2 for a small file or a result, 3 for a large file", async () => {
+		await counts(2, async (chance) => send(`cas/${await sha256(small(`${chance}`))}`, chance, small(`${chance}`)));
+		await counts(2, (chance) => send(`ac/${(chance * 1e4).toFixed().padStart(64, "0")}`, chance, actionResult([])));
+		await counts(2, async (chance) => {
+			// The reservation, 1 row, and the file's row, 2, are two batches.
+			const bytes = large(`${chance}`);
+			return send(`cas/${await sha256(bytes)}`, chance, bytes);
+		});
+	});
+
+	it("takes a touch by its size, and one of over 1,000 rows as it is", async () => {
+		const names = JSON.stringify(Array.from({ length: 600 }, (_, i) => i.toString(16).padStart(64, "0")));
+		await db
+			.prepare("INSERT INTO files (hash, data, size, db, used) SELECT value, x'', 0, 500, 0 FROM json_each(?1)")
+			.bind(names)
+			.run();
+		await put(`ac/${ACTION}`, actionResult(await hashes("files")));
+		await db.exec("DELETE FROM usage");
+		await db.exec("UPDATE state SET rows = 0");
+		await age("results", ACTION, 1);
+		await db.exec("UPDATE files SET used = used - 1");
+		expect((await send(`ac/${ACTION}`, 0.9999)).status).toBe(200);
+		expect(await rows()).toBe(1202);
+		const today = await db.prepare(`SELECT ${DAYS}`).first(DAYS);
+		expect(await lines()).toEqual(["*", "bob"].map((who) => ({ who, day: today, requests: 0, rows: 1202 })));
+		// Nothing written, nothing counted.
+		expect((await send(`ac/${ACTION}`, 0.001)).status).toBe(200);
+		expect(await rows()).toBe(1202);
+	});
+});
+
+describe("a farm", () => {
+	const result = (name: string, note = "") => store(small(name)).then((file) => actionResult([file], [], note));
+	const by = (response: Response) => ["Writer", "Confirmed"].map((name) => response.headers.get(`X-Stockhand-${name}`));
+	const [ann, bob, cid] = [as("ann"), as("bob"), as("cid")];
+	const path = `one/ac/${ACTION}`;
+
+	it("keeps the first result, and touches it and its files when another comes", async () => {
+		const [first, later] = [await result("a", "first"), await result("a", "later")];
+		for (const who of [writer, ann]) {
+			await db.exec("DELETE FROM results");
+			expect((await ask(path, who, first)).status).toBe(200);
+			await age("results", ACTION, 5);
+			await db.exec("UPDATE files SET used = used - 5");
+			expect((await ask(path, who, later)).status).toBe(200);
+			expect(new Uint8Array(await (await get(`ac/${ACTION}`)).arrayBuffer())).toEqual(first);
+			const used = `SELECT ${DAYS} - r.used AS result, ${DAYS} - f.used AS file FROM results r, files f`;
+			expect(await db.prepare(used).first()).toEqual({ result: 0, file: 0 });
+		}
+	});
+
+	it("notes the first member who agrees, once, and compares no more", async () => {
+		const same = await result("a", "first");
+		expect(by(await ask(path, ann, same))).toEqual(["ann", null]);
+		expect(by(await ask(path, ann, same))).toEqual(["ann", null]);
+		expect(by(await ask(path, writer, same))).toEqual(["ann", null]);
+		expect(by(await ask(path, bob, await result("a", "later"), 0))).toEqual(["ann", "bob"]);
+		expect(by(await ask(path, cid, await result("b"), 0))).toEqual(["ann", "bob"]);
+		expect(by(await get(`ac/${ACTION}`))).toEqual(["ann", "bob"]);
+		expect([(await state())?.agreed, await lines("disagreements")]).toEqual([1000, []]);
+		expect(errors).not.toHaveBeenCalled();
+	});
+
+	it("writes a difference down, says so in the log, answers 200 and keeps the first", async () => {
+		const first = await result("a");
+		await ask(path, ann, first);
+		expect(by(await ask(path, bob, await result("b")))).toEqual(["ann", "!"]);
+		expect(by(await ask(path, cid, first))).toEqual(["ann", "!"]);
+		expect(new Uint8Array(await (await get(`ac/${ACTION}`)).arrayBuffer())).toEqual(first);
+		const [a, b] = [await sha256(small("a")), await sha256(small("b"))];
+		const differs = [
+			[`out: file ${a}, 0 bytes`, "first"],
+			[`out: file ${b}, 0 bytes`, "later"],
+		].sort();
+		const shape = await sha256(text('["out"]'));
+		expect(await lines("disagreements")).toEqual([
+			{
+				...{ hash: ACTION, writer: "bob", first_writer: "ann", shape, day: expect.any(Number) },
+				differs: JSON.stringify(differs),
+			},
+		]);
+		expect(errors).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(String(errors.mock.lastCall?.[0]))).toMatchObject({
+			...{ status: 200, hash: ACTION, who: "job of bob" },
+			error: expect.stringContaining("bob sent another result than ann stored"),
+		});
+	});
+
+	it("does not compare with a result from before the farm", async () => {
+		await ask(path, writer, await result("a"));
+		expect(by(await ask(path, bob, await result("b")))).toEqual([null, null]);
+		expect(await lines("disagreements")).toEqual([]);
+	});
+
+	it("compares also when the first result comes in the middle of the second's upload", async () => {
+		const [first, later] = [await result("a"), await result("b")];
+		let raced = false;
+		env.DB_ONE = {
+			prepare: (sql: string) => db.prepare(sql),
+			batch: async (statements: D1PreparedStatement[]) => {
+				if (!raced) {
+					raced = true;
+					await ask(path, ann, first);
+				}
+				return db.batch(statements);
+			},
+		};
+		expect(by(await ask(path, bob, later))).toEqual(["ann", "!"]);
+	});
+
+	it("does not confirm another result that took the place of the compared one", async () => {
+		const [first, other] = [await result("a"), await result("b")];
+		await ask(path, ann, first);
+		env.DB_ONE = {
+			prepare: (sql: string) => db.prepare(sql),
+			batch: async (statements: D1PreparedStatement[]) => {
+				await db.prepare("UPDATE results SET body = ?1").bind(other).run();
+				return db.batch(statements);
+			},
+		};
+		expect(by(await ask(path, bob, first))).toEqual(["ann", null]);
+		expect(await lines("results")).toMatchObject([{ body: [...other], confirmed: "" }]);
+	});
+
+	it("treats a removed member's results as absent, replaces and deletes them, and keeps the files", async () => {
+		const [first, later] = [await result("a", "poison"), await result("a", "good")];
+		await ask(path, bob, first);
+		await ask(`one/ac/${OTHER}`, bob, first);
+		await ask(path, ann, first);
+		const epoch = async () => (await get(`cas/${OTHER}`)).headers.get("X-Stockhand-Epoch");
+		const before = await epoch();
+		config.removed = ["bob"];
+		expect(await epoch()).not.toBe(before);
+		expect((await get(`ac/${ACTION}`)).status).toBe(404);
+		expect(by(await ask(path, ann, later))).toEqual(["ann", null]);
+		expect(new Uint8Array(await (await get(`ac/${ACTION}`)).arrayBuffer())).toEqual(later);
+		expect(by(await get(`ac/${ACTION}`))).toEqual(["ann", null]);
+		await tick(env);
+		expect([await hashes("results"), (await hashes("files")).length]).toEqual([[ACTION], 1]);
+	});
+
+	it("does not count a removed member's confirmation, and takes another's", async () => {
+		const same = await result("a");
+		await ask(path, ann, same);
+		expect(by(await ask(path, bob, same))).toEqual(["ann", "bob"]);
+		config.removed = ["bob"];
+		expect(by(await get(`ac/${ACTION}`))).toEqual(["ann", null]);
+		expect(by(await ask(path, cid, same))).toEqual(["ann", "cid"]);
+		expect(by(await get(`ac/${ACTION}`))).toEqual(["ann", "cid"]);
+	});
+
+	it("puts the epoch on every answer to a valid identity, and changes it at both ends of an emptying", async () => {
+		const epochs = async () => {
+			const reader: Identify = async () => ({ name: "eve", access: "read", who: "eve", writer: "" });
+			const answers = [
+				await get(`ac/${ACTION}`),
+				await get(`cas/${ACTION}`),
+				await put(`cas/${ACTION}`, small("wrong")),
+				await ask(`one/cas/${ACTION}`, reader, small("x")),
+				await ask("one/usage", reader),
+			];
+			const all = new Set(answers.map(({ headers }) => headers.get("X-Stockhand-Epoch")));
+			expect(all.size).toBe(1);
+			return [...all][0];
+		};
+		const seen = [await epochs()];
+		expect(seen[0]).toMatch(/^[0-9a-f]{16}$/);
+		await db.exec("UPDATE state SET emptying = 1");
+		seen.push(await epochs());
+		await tick(env);
+		seen.push(await epochs());
+		expect(new Set(seen).size).toBe(3);
+		expect((await ship(`/one/ac/${ACTION}`)).headers.get("X-Stockhand-Epoch")).toBeNull();
+	});
+});
+
+describe("/<project>/usage", () => {
+	it("reads out everything beside its limit, and the price", async () => {
+		Object.assign(config, { max_bytes: 100_000, max_puts: 50 });
+		const file = await store(large("a"));
+		await put(`ac/${ACTION}`, actionResult([file]));
+		await ask(`one/ac/${ACTION}`, as("ann", ""), undefined, 0);
+		await ask(`one/ac/${OTHER}`, as("ann", ""), undefined, 0);
+		await db.exec("UPDATE state SET full = 1");
+		await ask(`one/cas/${await sha256(small("b"))}`, as("bob"), small("b"), 0);
+		await db.exec("UPDATE state SET rows = 2000000, puts = 40");
+		const response = await ship("/one/usage", { headers: basic("ann's token") });
+		expect([response.status, response.headers.get("Content-Type")]).toEqual([200, "application/json"]);
+		const read = (await response.json()) as { d1_bytes: number; dollars: { d1_storage: number; total: number } };
+		const d1_storage = read.d1_bytes * 0.75e-9;
+		expect(read).toEqual({
+			...{ r2_bytes: 20_000, max_bytes: 100_000, r2_objects: 1, d1_bytes: expect.any(Number), max_d1_bytes: 1.5e9 },
+			month: {
+				...{ requests: 3000, max_requests: 3_000_000, rows: 2_000_000, max_rows: 5_000_000, puts: 40, max_puts: 50 },
+				...{ gets: 2000, hits: 1000, refused: 1000, agreed: 0 },
+			},
+			today: {
+				...{ max_requests: 300_000, max_rows: 500_000, puts: 1, max_puts: 5 },
+				who: [
+					{ who: "*", requests: 3000, rows: 0 },
+					{ who: "ann", requests: 2000, rows: 0 },
+					{ who: "bob", requests: 1000, rows: 0 },
+				],
+			},
+			disagreements: 0,
+			dollars: {
+				requests: expect.closeTo(0.0009, 9),
+				rows: 2,
+				puts: expect.closeTo(0.00018, 9),
+				r2_reads: expect.closeTo(0.00036, 9),
+				r2_storage: expect.closeTo(0.00000037, 12),
+				d1_storage: expect.closeTo(d1_storage, 12),
+				total: expect.closeTo(2.00144037 + d1_storage, 9),
+				prices_read: "2026-12-24",
+				note: expect.stringContaining("without the plan's allowances"),
+			},
+		});
+		expect(read.d1_bytes).toBeGreaterThan(20_000);
+	});
+
+	it("answers only who may read that project, and names no other", async () => {
+		expect((await ship("/one/usage")).status).toBe(401);
+		expect((await ship("/one/usage", { headers: basic("bob's token") })).status).toBe(401);
+		expect((await ship("/nine/usage", { headers: basic("ann's token") })).status).toBe(401);
+		await ask("two/usage", as("bob"), undefined, 0);
+		const mine = await (await ship("/one/usage", { headers: basic("ann's token") })).text();
+		expect(mine).not.toMatch(/two|bob/);
+	});
+
+	it("still answers when every limit is reached, and is itself counted", async () => {
+		await db.exec("UPDATE state SET requests = 9000000, rows = 9000000");
+		expect((await ask("one/usage", as("ann"), undefined, 0)).status).toBe(200);
+		expect(await state()).toMatchObject({ requests: 9_001_000, gets: 0, hits: 0 });
+	});
+
+	it("has a path of its own even for a project with that name", async () => {
+		env = { PROJECT_USAGE: config, DB_USAGE: db, BUCKET_USAGE: bucket };
+		const headers = basic("ann's token");
+		expect((await ship("/usage/usage", { headers })).status).toBe(200);
+		expect((await ship(`/usage/ac/${ACTION}`, { headers })).status).toBe(404);
+		expect((await ship("/usage", { headers })).status).toBe(404);
+	});
+});
+
+describe("a database of 0.1.0", () => {
+	it("goes on with its rows after the migration alone", async () => {
+		const old = stores.DB_OLD;
+		await applyD1Migrations(old, stores.MIGRATIONS.slice(0, 1));
+		const [a, b] = [small("a"), large("b")];
+		const [hashA, hashB] = [await sha256(a), await sha256(b)];
+		const key = `${hashB}/${crypto.randomUUID()}`;
+		await bucket.put(key, b);
+		const body = actionResult([hashA, hashB]);
+		const insert = (table: string, columns: string, ...values: unknown[]) =>
+			old
+				.prepare(`INSERT INTO ${table} (${columns}, used) VALUES (${values.map(() => "?").join()}, ${DAYS} - 1)`)
+				.bind(...values)
+				.run();
+		await insert("files", "hash, data, size, db", hashA, a, 0, 501);
+		await insert("files", "hash, key, size, db", hashB, key, 20_000, 500);
+		await insert("results", "hash, body, files, db", ACTION, body, JSON.stringify([hashA, hashB]), 900);
+		await old.exec("UPDATE state SET bytes = 20000, puts = 7, requests = 5000, month = strftime('%Y-%m', 'now')");
+		const all = async (table: string, columns: string) =>
+			(await old.prepare(`SELECT ${columns} FROM ${table} ORDER BY hash`).all()).results;
+		const before = [
+			await all("files", "hash, key, data, size, db, used"),
+			await all("results", "hash, body, files, db, used"),
+		];
+
+		await applyD1Migrations(old, stores.MIGRATIONS);
+		expect([
+			await all("files", "hash, key, data, size, db, used"),
+			await all("results", "hash, body, files, db, used"),
+		]).toEqual(before);
+		expect(await old.prepare("SELECT * FROM state").first()).toMatchObject({
+			...{ bytes: 20_000, puts: 7, requests: 5000 },
+			...{ rows: 0, objects: 1, emptied: 0 },
+		});
+
+		env.DB_ONE = old;
+		const served = await ask(`one/ac/${ACTION}`, as("ann"));
+		expect(new Uint8Array(await served.arrayBuffer())).toEqual(body);
+		for (const hash of [hashA, hashB]) expect((await get(`cas/${hash}`)).status).toBe(200);
+		expect((await ask(`one/ac/${OTHER}`, as("ann"), body)).status).toBe(200);
+		await tick(env);
+		expect((await all("results", "hash, writer")).map(({ writer }) => writer)).toEqual(["", "ann"]);
+		expect(errors).not.toHaveBeenCalled();
 	});
 });
 
