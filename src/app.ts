@@ -20,6 +20,7 @@ export type Env = Record<string, unknown>;
 
 const ROUTE = /^\/([a-z][a-z0-9-]*)\/(ac|cas)\/([0-9a-f]{64})$/;
 const PREFIX = "PROJECT_";
+const KEYS = ["max_bytes", "max_puts", "max_requests", "readers", "ci_rules"];
 const RUN_OVERDUE = 3 * 3600;
 const SAMPLE = 1000;
 
@@ -38,6 +39,8 @@ function open(env: Env, name: string): { config: Config; project: Project } | nu
 	const config = env[variable] as Config | undefined;
 	if (config === undefined) return null;
 	if (typeof config !== "object" || !config) throw new Error(`${variable} must be a JSON variable, not text`);
+	const unknown = Object.keys(config).find((key) => !KEYS.includes(key));
+	if (unknown !== undefined) throw new Error(`${variable} has only the keys ${KEYS.join(", ")}, not ${unknown}`);
 	const db = env[`DB_${suffix(name)}`] as D1Database | undefined;
 	const bucket = env[`BUCKET_${suffix(name)}`] as R2Bucket | undefined;
 	const { max_bytes: maxBytes = 30e9, max_puts: maxPuts = 300_000, max_requests: maxRequests = 3_000_000 } = config;
@@ -133,11 +136,12 @@ async function route(request: Request, env: Env, identify: Identify, sampled: bo
 	return putResult(project, hash, await request.bytes());
 }
 
-/** Red when a project's timer has not finished a run for 3 hours. Says nothing about which.
+/** Red without a project, and when a project's timer has not finished a run for 3 hours. Says nothing about which.
  * A project over its requests is no fault, so it is only counted. */
 async function health(env: Env): Promise<Answer> {
 	const all = await Promise.all(projects(env).map(async (name) => condition(openListed(env, name))));
-	const age = Math.max(0, ...all.map((one) => one.age));
+	if (!all.length) return { status: 503, outcome: `no project is configured, set a JSON variable ${PREFIX}<NAME>` };
+	const age = Math.max(...all.map((one) => one.age));
 	const status = age > RUN_OVERDUE ? 503 : 200;
 	const body = new TextEncoder().encode(
 		JSON.stringify({

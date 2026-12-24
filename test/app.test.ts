@@ -169,6 +169,7 @@ describe("routes", () => {
 		["PROJECT_my_app", { readers: [] }, "must be named PROJECT_MY_APP"],
 		["PROJECT_MY_APP", '{"readers": []}', "PROJECT_MY_APP must be a JSON variable, not text"],
 		["PROJECT_MY_APP", "", "PROJECT_MY_APP must be a JSON variable, not text"],
+		["PROJECT_MY_APP", { max_byte: 1 }, "ci_rules, not max_byte"],
 	])("turns /healthz red and says why in the log for %s = %j", async (variable, value, reason) => {
 		env = { ...env, [variable]: value, DB_MY_APP: stores.DB_TWO, BUCKET_MY_APP: stores.BUCKET_TWO };
 		await tick(env);
@@ -194,15 +195,22 @@ describe("routes", () => {
 		expect(errors.mock.calls.flat()).toEqual([repair, repair, repair, repair]);
 	});
 
-	it("answers /healthz with the version, and red until every timer has run", async () => {
+	it("answers /healthz red and says why when there is no project", async () => {
 		const bare = await exports.default.fetch("https://cache.test/healthz");
-		expect([bare.status, await bare.json()]).toEqual([
-			200,
-			{ version: pkg.version, seconds_since_last_run: 0, projects_over_budget: 0 },
+		expect([bare.status, await bare.text()]).toEqual([
+			503,
+			"no project is configured, set a JSON variable PROJECT_<NAME>\n",
 		]);
+	});
+
+	it("answers /healthz with the version, and red until every timer has run", async () => {
 		expect((await ship("/healthz")).status).toBe(503);
 		await tick(env);
-		expect((await ship("/healthz")).status).toBe(200);
+		const green = await ship("/healthz");
+		expect([green.status, await green.json()]).toEqual([
+			200,
+			{ version: pkg.version, seconds_since_last_run: expect.any(Number), projects_over_budget: 0 },
+		]);
 		await stores.DB_TWO.exec("UPDATE state SET last_run = last_run - 10900");
 		const red = await ship("/healthz");
 		expect([red.status, await red.json()]).toEqual([503, expect.objectContaining({ version: pkg.version })]);
