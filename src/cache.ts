@@ -103,6 +103,8 @@ const STATE = `(SELECT bytes, emptying, emptied, full,
 	LEFT JOIN usage AS mine ON mine.who = ?1 ->> 'who' AND mine.day = ${TODAY})`;
 const MAY_WRITE = `EXISTS (SELECT 1 FROM ${STATE} WHERE NOT spent AND NOT no_rows)`;
 const REMOVED = "(SELECT value FROM json_each(?1, '$.removed'))";
+/** Who confirmed a result, or '': the word of a removed member does not count. */
+const CONFIRMED = `CASE WHEN confirmed IN ${REMOVED} THEN '' ELSE confirmed END`;
 
 /** `over` stretches the limits on requests. */
 function limits(p: Visit, over = 1): string {
@@ -332,7 +334,7 @@ type Stored = State & { body: number[] | null; writer: string; confirmed: string
 /** The state and the stored result, touched together with its files if today's first use may be written down. */
 async function use(p: Visit, hash: string): Promise<Stored> {
 	const read = p.db
-		.prepare(`SELECT now.*, body, writer, confirmed, used <= ${TODAY} - ${TOUCH} AS stale FROM ${STATE} AS now
+		.prepare(`SELECT now.*, body, writer, ${CONFIRMED} AS confirmed, used <= ${TODAY} - ${TOUCH} AS stale FROM ${STATE} AS now
 			LEFT JOIN results ON hash = ?2 AND NOT emptying AND writer NOT IN ${REMOVED}`)
 		.bind(limits(p), hash);
 	let row = look<Stored>(p, await read.all());
@@ -424,7 +426,7 @@ async function compare(p: Visit, hash: string, stored: Stored, later: Result): P
 	// It names the body that was compared: the row may have gone since, and another come.
 	const batch = await p.db.batch([
 		p.db
-			.prepare(`UPDATE results SET confirmed = ?4 WHERE hash = ?2 AND body = ?3 AND confirmed = '' AND ${MAY_WRITE}`)
+			.prepare(`UPDATE results SET confirmed = ?4 WHERE hash = ?2 AND body = ?3 AND ${CONFIRMED} = '' AND ${MAY_WRITE}`)
 			.bind(limits(p), hash, body, verdict),
 		p.db
 			.prepare(`INSERT INTO disagreements (hash, writer, first_writer, shape, differs, day)

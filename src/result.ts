@@ -71,7 +71,14 @@ function digestsIn(entry: Uint8Array, digestField: number): Digest[] {
 	return digests;
 }
 
-const text = (value: Uint8Array) => new TextDecoder().decode(value);
+/** Refuses what is not UTF-8, as Bazel does, and keeps a byte order mark: two names that differ must not look alike. */
+function text(value: Uint8Array): string {
+	try {
+		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(value);
+	} catch {
+		throw new Malformed("a text is not UTF-8");
+	}
+}
 
 /** The last value of a number field, or 0. */
 function number(message: Uint8Array, wanted: number): bigint {
@@ -91,7 +98,7 @@ export interface Result {
 }
 
 /**
- * ActionResult: output_files = 2 (path = 1, digest = 2, is_executable = 4), output_directories = 3 (path = 1,
+ * ActionResult: output_files = 2 (path = 1, digest = 2, is_executable = 4, contents = 5), output_directories = 3 (path = 1,
  * tree_digest = 3), exit_code = 4, stdout_digest = 6, stderr_digest = 8. Symlinks (path = 1, target = 2) stand in
  * output_file_symlinks = 10, output_directory_symlinks = 11 and output_symlinks = 12, and may stand in two of them.
  */
@@ -112,7 +119,12 @@ export function readResult(message: Uint8Array): Result {
 		if (field === 2) {
 			const digests = digestsIn(value, 2);
 			files.push(...digests.map(({ hash }) => hash));
-			output(value, `${number(value, 4) ? "executable" : "file"} ${contents(digests)}`);
+			// Bazel may take a file from here, and then does not check it against the hash.
+			let inline = "";
+			for (const [inner, bytes] of fields(value)) {
+				if (inner === 5) inline = bytes.length ? `, inline ${bytes.toBase64()}` : "";
+			}
+			output(value, `${number(value, 4) ? "executable" : "file"} ${contents(digests)}${inline}`);
 		} else if (field === 3) {
 			const digests = digestsIn(value, 3);
 			trees.push(...digests.map(({ hash }) => hash));

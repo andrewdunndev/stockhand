@@ -16,7 +16,7 @@ const PATHS = ["out/dir", "out/x", "out/y", "s"];
 const OUTPUTS = [
 	"exit code -1",
 	`out/x: executable ${of("1")}, 300 bytes`,
-	`out/y: file ${of("2")}, 300 bytes`,
+	`out/y: file ${of("2")}, 300 bytes, inline aW5saW5l`,
 	`out/dir: directory ${of("3")}, 300 bytes`,
 	"s: symlink to x",
 ];
@@ -58,6 +58,7 @@ describe("parser", () => {
 		["an output without a digest", [0x12, 0x03, 0x0a, 0x01, 0x61]],
 		["a digest without a hash", [0x32, 0x02, 0x10, 0x01]],
 		["a hash that is not SHA-256", [0x32, 0x03, 0x0a, 0x01, 0x61]],
+		["a path that is not UTF-8", [0x62, 0x03, 0x0a, 0x01, 0xff]],
 		["an unknown wire type", [0x0b]],
 		["field 0", [0x02, 0x00]],
 		["a number without an end", new Array(11).fill(0xff)],
@@ -127,6 +128,18 @@ describe("the difference between two results", () => {
 			[`out: ${what} ${a}, 0 bytes`, "first"],
 			[`out: ${what} ${a}, 4 bytes`, "later"],
 		]);
+	});
+
+	it("names a path or target that differs only in a byte order mark, and inline contents", () => {
+		const file = (path: string, ...more: Uint8Array[]) =>
+			field(2, field(1, text(path)), field(2, field(1, text(a))), ...more);
+		expect(between(file("out"), file("\ufeffout"))).toHaveLength(2);
+		expect(between(link(12, "x"), link(12, "\ufeffx"))).toHaveLength(2);
+		expect(between(file("out"), file("out", field(5, text("evil"))))).toEqual([
+			[`out: file ${a}, 0 bytes, inline ZXZpbA==`, "later"],
+			[`out: file ${a}, 0 bytes`, "first"],
+		]);
+		expect(between(file("out"), file("out", field(5)))).toBeNull();
 	});
 
 	it("is at most 4 KB, and never empty", () => {

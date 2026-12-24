@@ -113,7 +113,7 @@ export const mutations: Record<string, Edit[]> = {
  */
 export const probes: Record<string, Edit[]> = {
 	"a comparison is written past the limit on rows": [
-		[`AND confirmed = '' AND \${MAY_WRITE}`, "AND confirmed = '' AND ?1 = ?1"],
+		[`AND \${CONFIRMED} = '' AND \${MAY_WRITE}`, `AND \${CONFIRMED} = '' AND ?1 = ?1`],
 	],
 	"a disagreement is written past the limit on rows": [[`AND ?4 IS NOT NULL AND \${MAY_WRITE}`, "AND ?4 IS NOT NULL"]],
 	"a lost object's results are deleted past the limit on rows": [
@@ -143,10 +143,13 @@ export const probes: Record<string, Edit[]> = {
 	"a confirmed result is compared again": [["(confirmed && confirmed !== DIFFERS)", "false"]],
 	"a difference is cleared by the next member who agrees": [
 		["if (!differs && confirmed) return known;", ""],
-		["AND confirmed = '' AND", "AND"],
+		[`AND \${CONFIRMED} = '' AND`, "AND"],
 	],
 	"a result that was not compared is confirmed": [
-		["WHERE hash = ?2 AND body = ?3 AND confirmed = ''", "WHERE hash = ?2 AND ?3 = ?3 AND confirmed = ''"],
+		[`WHERE hash = ?2 AND body = ?3 AND \${CONFIRMED}`, `WHERE hash = ?2 AND ?3 = ?3 AND \${CONFIRMED}`],
+	],
+	"a removed member's confirmation counts": [
+		[`CASE WHEN confirmed IN \${REMOVED} THEN '' ELSE confirmed END`, "confirmed"],
 	],
 	"a new month goes on with the old month's rows": [["puts = 0, requests = 0, rows = 0", "puts = 0, requests = 0"]],
 	"a small batch is always counted": [["p.random() * SAMPLE < rows", "0 < rows"]],
@@ -180,6 +183,8 @@ export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
 		edits: [['number(value, 4) ? "executable" : "file"', '"file"']],
 	},
 	"the size is not compared": { file: "result.ts", edits: [[/, \$\{size\} bytes/, ""]] },
+	"inline contents are not compared": { file: "result.ts", edits: [["if (inner === 5)", "if (inner === 0)"]] },
+	"a byte order mark is not compared": { file: "result.ts", edits: [[", ignoreBOM: true", ""]] },
 	"a reader's own limit is not passed on": {
 		file: "identity.ts",
 		edits: [['who: name, writer: "", maxRequestsDay }', 'who: name, writer: "" }']],

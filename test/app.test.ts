@@ -992,6 +992,16 @@ describe("a farm", () => {
 		expect([await hashes("results"), (await hashes("files")).length]).toEqual([[ACTION], 1]);
 	});
 
+	it("does not count a removed member's confirmation, and takes another's", async () => {
+		const same = await result("a");
+		await ask(path, ann, same);
+		expect(by(await ask(path, bob, same))).toEqual(["ann", "bob"]);
+		config.removed = ["bob"];
+		expect(by(await get(`ac/${ACTION}`))).toEqual(["ann", null]);
+		expect(by(await ask(path, cid, same))).toEqual(["ann", "cid"]);
+		expect(by(await get(`ac/${ACTION}`))).toEqual(["ann", "cid"]);
+	});
+
 	it("puts the epoch on every answer to a valid identity, and changes it at both ends of an emptying", async () => {
 		const epochs = async () => {
 			const reader: Identify = async () => ({ name: "eve", access: "read", who: "eve", writer: "" });
