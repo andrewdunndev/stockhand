@@ -40,6 +40,9 @@ interface Store {
 	/** Every row's day of last use, as of the last call. */
 	used: Map<string, number>;
 	emptying: boolean;
+	/** The month's requests, as of the last call, and how many are allowed. */
+	requests: number;
+	limit: number;
 }
 
 const write: Identify = async () => ({ name: "test", access: "write" });
@@ -65,7 +68,7 @@ async function createStore(name: string): Promise<Store> {
 	const actions: string[] = [];
 	for (let i = 0; i < 10; i++) actions.push(await sha256(new TextEncoder().encode(`${name} action ${i}`)));
 	return {
-		...{ name, db, files, hashes: plain, trees, actions, epoch: 0, emptying: false },
+		...{ name, db, files, hashes: plain, trees, actions, epoch: 0, emptying: false, requests: 0, limit: 0 },
 		...{ bucket: new Map(), bodies: new Map(), promised: new Map(), used: new Map() },
 	};
 }
@@ -144,32 +147,33 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 	}
 
 	async function check(store: Store): Promise<void> {
-		const [broken, files, results, flag] = await store.db.batch<{ hash: string; key: string | null; used: number }>([
+		const [broken, files, results, state] = await store.db.batch<Record<string, unknown>>([
 			store.db.prepare(`SELECT 1 FROM results r, json_each(r.files) j LEFT JOIN files f ON f.hash = j.value
 				WHERE f.hash IS NULL OR f.used < r.used LIMIT 1`),
 			store.db.prepare("SELECT hash, key, used FROM files"),
 			store.db.prepare("SELECT hash, used FROM results"),
-			store.db.prepare("SELECT 1 FROM state WHERE emptying"),
+			store.db.prepare("SELECT emptying, requests FROM state"),
 		]);
 		if (broken.results.length) fail("a result names a file that is gone or older than itself");
 		const present = new Map([...files.results, ...results.results].map((row) => [String(row.hash), Number(row.used)]));
 		if (store.emptying) {
 			for (const hash of present.keys()) if (!store.used.has(hash)) fail("something was stored during an emptying");
 		} else {
-			const young = Math.floor(latest / DAY) - 3;
+			const young = Math.floor(latest / DAY) - 1;
 			for (const [hash, used] of store.used) {
-				if (used >= young && !present.has(hash)) fail("a row went within 4 days of its last use");
+				if (used >= young && !present.has(hash)) fail("a row went within 2 days of its last use");
 			}
 		}
 		store.used = present;
-		store.emptying = flag.results.length > 0;
+		store.emptying = Boolean(state.results[0].emptying);
+		store.requests = Number(state.results[0].requests);
 		if (store.emptying) {
 			store.promised.clear();
 			store.epoch++;
 		}
 		for (const { hash, key } of files.results) {
-			if (key && !store.bucket.has(key)) fail("a row has no object");
-			if (!store.files.has(hash)) fail("a file crossed from another project");
+			if (key && !store.bucket.has(String(key))) fail("a row has no object");
+			if (!store.files.has(String(hash))) fail("a file crossed from another project");
 		}
 		for (const [hash, until] of store.promised) {
 			if (until < now) store.promised.delete(hash);
@@ -197,11 +201,14 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 					objects.set(key, { bytes, uploaded: now });
 					task.stored = now;
 				}),
-			get: (key: string) =>
-				call(task, store, async () => {
+			get: (key: string) => {
+				// Between a row and its object there is time for an eviction and a new upload.
+				task.slow ||= chance(0.5);
+				return call(task, store, async () => {
 					const object = objects.get(key);
 					return object ? { body: new Response(object.bytes).body, size: object.bytes.length } : null;
-				}),
+				});
+			},
 			delete: (keys: string | string[]) =>
 				call(task, store, async () => {
 					for (const key of [keys].flat()) objects.delete(key);
@@ -223,7 +230,7 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 			all.flatMap((store) => {
 				const name = store.name.toUpperCase();
 				return [
-					[`PROJECT_${name}`, { max_bytes: 150_000, max_puts: 400 }],
+					[`PROJECT_${name}`, { max_bytes: 150_000, max_puts: 400, max_requests: store.limit }],
 					[`DB_${name}`, database(task, store)],
 					[`BUCKET_${name}`, bucket(task, store)],
 				];
@@ -238,7 +245,7 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 			headers: body && { "Content-Length": String(body.length) },
 		});
 		const ctx = { waitUntil() {} } as unknown as ExecutionContext;
-		const response = await app.serve(request, bindings(task), ctx, write);
+		const response = await app.serve(request, bindings(task), ctx, write, () => (!calm && chance(0.5) ? 0 : 1));
 		const bytes = new Uint8Array(await response.arrayBuffer());
 		task.stored = undefined;
 		if (response.status === 503 ? !task.faulted : ![200, 404, 409, 507].includes(response.status)) {
@@ -277,6 +284,8 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 		for (const hash of files) {
 			task.faulted = false;
 			const { status } = await fetchFile(task, store, hash);
+			// A tenth above the limit, files are refused too, but they must still be there.
+			if (status === 507 && store.requests >= Math.floor(store.limit * 1.1)) continue;
 			if (status !== 200 && !task.faulted && now < until && epoch === store.epoch) {
 				fail(`a file of a result served within a day answered ${status}`);
 			}
@@ -289,9 +298,8 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 		return file;
 	}
 
-	/** A slow download of a file that eviction would take next. */
+	/** A download of a file that eviction would take next. */
 	async function fetchCold(task: Task, store: Store): Promise<void> {
-		task.slow = chance(0.7);
 		const [coldest] = [...store.used]
 			.filter(([hash]) => store.files.has(hash))
 			.sort((a, b) => a[1] - b[1] || random() - 0.5);
@@ -306,6 +314,10 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 
 	const empty = (task: Task, store: Store) =>
 		call(task, store, () => batch(store, [{ sql: "UPDATE state SET emptying = 1", args: [] }]));
+
+	/** Others use the cache too: from below the limit to more than a tenth above it, or back. */
+	const spend = (task: Task, store: Store) =>
+		call(task, store, () => batch(store, [{ sql: "UPDATE state SET requests = ?1", args: [1000 * (25 + below(12))] }]));
 
 	/** Starts a task, or lets one go on, until it next waits for a store or ends. */
 	async function step(task: Task, job?: () => Promise<unknown>): Promise<void> {
@@ -330,7 +342,7 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 	console.log = () => {};
 	// The timer reports its errors here, and so does a read that finds an object missing.
 	console.error = (line: string) => {
-		if (!running?.faulted) fail(line);
+		if (!running?.faulted && !line.includes('"over_budget":true')) fail(line);
 	};
 	try {
 		for (const store of all) {
@@ -342,6 +354,9 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 			store.bodies.clear();
 			store.used.clear();
 			store.emptying = false;
+			// About 60 requests here, or none of them too many.
+			store.limit = chance(0.5) ? 1e9 : 30_000;
+			store.requests = 0;
 		}
 		for (let i = 0; i < steps && !failure; i++) {
 			advance(now + (chance(0.005) ? below(4 * DAY) : chance(0.02) ? below(12 * HOUR) : below(600)));
@@ -354,6 +369,7 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 				else if (roll < 0.75) await step(task, () => fetchCold(task, store));
 				else if (roll < 0.78) await step(task, () => trespass(task, store));
 				else if (roll < 0.8) await step(task, () => empty(task, store));
+				else if (roll < 0.83) await step(task, () => spend(task, store));
 				else await step(task, () => app.tick(bindings(task)));
 				continue;
 			}

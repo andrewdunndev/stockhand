@@ -57,10 +57,16 @@ typecheck:
 test:
   extends: .node
   stage: test
+  timeout: 30 minutes
   cache:
     policy: pull-push
   variables:
-    RACE_SEEDS: "500"
+    RACE_SEEDS: "100"
     RACE_STEPS: "2000"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      variables:
+        RACE_SEEDS: "500"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   script:
     - npm test

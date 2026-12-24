@@ -7,7 +7,7 @@ const CLOCK_TOUCH = `UPDATE files SET used = \${TODAY} WHERE used < \${TODAY} AN
 
 /** Each breaks one rule of the cache. The race test must notice every one. */
 export const mutations: Record<string, Edit[]> = {
-	"the minimum age is 0": [["const GRACE = 4;", "const GRACE = 0;"]],
+	"the minimum age is 0": [["const GRACE = 2;", "const GRACE = 0;"]],
 	"a result PUT does not count its files": [
 		["AND (SELECT count(*) FROM files WHERE hash IN (SELECT value FROM json_each(?3))) = json_array_length(?3)", ""],
 	],
@@ -28,9 +28,9 @@ export const mutations: Record<string, Edit[]> = {
 	"the sweep ignores age": [[".filter((object) => object.uploaded.getTime() / 1000 < now - 86400)", ""]],
 	// The next two go red only when midnight falls between two statements of a batch.
 	"a result PUT touches the files first, by the clock": [
-		["const [stored, , closed]", "const [, stored, closed]"],
+		["const [stored, , after]", "const [, stored, after]"],
 		[
-			/(const \[, stored, closed\] = await p\.db\.batch\(\[\n)(.*?)\t\tp\.db\.prepare\(TOUCH_FILES\)\.bind\(hash\),\n/s,
+			/(const \[, stored, after\] = await p\.db\.batch<.*?>\(\[\n)(.*?)\t\tp\.db\.prepare\(TOUCH_FILES\)\.bind\(hash\),\n/s,
 			`$1p.db.prepare(\`${CLOCK_TOUCH} (SELECT value FROM json_each(?1))\`).bind(files),\n$2`,
 		],
 	],
@@ -50,12 +50,14 @@ export const mutations: Record<string, Edit[]> = {
 	"a missing object drops a row by hash alone": [["AND key = ?2", "AND ?2 = ?2", 2]],
 	"a result PUT does not check emptying": [
 		[/(INSERT INTO results .*?FROM state WHERE) NOT emptying AND/s, "$1"],
-		["WHERE emptying OR full", "WHERE full"],
+		["emptying OR full AS closed", "full AS closed"],
 	],
 	"a file PUT does not check emptying": [
-		["FROM state WHERE NOT emptying AND NOT full ON CONFLICT", "FROM state WHERE NOT full ON CONFLICT"],
+		["FROM state WHERE NOT emptying AND NOT full AND requests < ?4", "FROM state WHERE NOT full AND requests < ?4"],
 		["FROM state WHERE NOT emptying ON CONFLICT", "FROM state WHERE true ON CONFLICT"],
 	],
+	// Goes red only if the race crosses the limit.
+	"a file GET stops at the limit, not a tenth above": [["Math.floor(p.maxRequests * 1.1)", "p.maxRequests"]],
 	"a run goes on after the emptying it served has ended": [[`AND \${EMPTYING} = ?2`, "AND ?2 = ?2", 2]],
 };
 
