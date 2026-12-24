@@ -10,6 +10,8 @@ import { actionResult, tree } from "./messages";
 const HOUR = 3600;
 const DAY = 24 * HOUR;
 const NAMES = ["one", "two"] as const;
+/** Someone else's object, in every bucket from the start. */
+const FOREIGN = "backups/2026.tar";
 
 type Statement = { sql: string; args: unknown[] };
 type Reply = { status: number; bytes: Uint8Array<ArrayBuffer> };
@@ -350,6 +352,7 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 			await store.db.exec("INSERT INTO state DEFAULT VALUES");
 			await store.db.exec("INSERT INTO clock VALUES (0)");
 			store.bucket.clear();
+			store.bucket.set(FOREIGN, { bytes: new Uint8Array(1), uploaded: 0 });
 			store.promised.clear();
 			store.bodies.clear();
 			store.used.clear();
@@ -389,7 +392,8 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 			const { results } = await store.db
 				.prepare("SELECT key FROM files WHERE key IS NOT NULL ORDER BY key")
 				.all<{ key: string }>();
-			const keys = [...store.bucket.keys()].sort();
+			if (!store.bucket.has(FOREIGN)) fail("the sweep took an object that is not the cache's");
+			const keys = [...store.bucket.keys()].filter((key) => key !== FOREIGN).sort();
 			if (String(results.map((row) => row.key)) !== String(keys)) fail("after a quiet day the bucket holds a stray");
 		}
 		return failure;

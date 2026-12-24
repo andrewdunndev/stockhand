@@ -692,8 +692,31 @@ describe("timer", () => {
 	});
 
 	it("leaves a young object without a row alone", async () => {
-		await bucket.put(`${ACTION}/young`, "x");
+		await bucket.put(`${ACTION}/${crypto.randomUUID()}`, "x");
 		await tick(env);
 		expect(await keys()).toHaveLength(1);
+	});
+
+	it("sweeps an old object without a row, but only one whose key it could have made", async () => {
+		const uuid = crypto.randomUUID();
+		const kept = [
+			ACTION,
+			`${ACTION}/`,
+			`${ACTION}/young`,
+			`${ACTION}/${uuid}.bak`,
+			`old/${ACTION}/${uuid}`,
+			"notes.txt",
+		];
+		for (const key of [...kept, `${ACTION}/${uuid}`]) await bucket.put(key, "x");
+		env.BUCKET_ONE = {
+			delete: (gone: string[]) => bucket.delete(gone),
+			list: async (options: R2ListOptions) => {
+				const page = await bucket.list(options);
+				return { ...page, objects: page.objects.map(({ key }) => ({ key, uploaded: new Date(0) })) };
+			},
+		};
+		await tick(env);
+		expect(ran()).toMatchObject({ strays: 1 });
+		expect(await keys()).toEqual(kept.sort());
 	});
 });

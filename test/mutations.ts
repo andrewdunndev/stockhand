@@ -15,7 +15,7 @@ export const mutations: Record<string, Edit[]> = {
 		[/(\tfor \(;;\) \{\n\t\tconst \{ meta \}.*?\n\t\}\n)(\tfor \(;;\) \{\n\t\tconst \{ results.*?\n\t\}\n)/s, "$2$1"],
 		[" AND NOT EXISTS (SELECT 1 FROM results WHERE used <= ?1)", ""],
 	],
-	"keys are stable": [["crypto.randomUUID()", '"same"']],
+	"keys are stable": [["crypto.randomUUID()", '"00000000-0000-4000-8000-000000000000"']],
 	"a result GET does not touch the files": [
 		["p.db.prepare(TOUCH_FILES).bind(hash),\n\t\t\tread,", 'p.db.prepare("SELECT 1"),\n\t\t\tread,'],
 	],
@@ -26,6 +26,7 @@ export const mutations: Record<string, Edit[]> = {
 		[/(\ttry \{\n\t\tawait p\.bucket\.put.*?\n\t\}\n)(\t\/\/ If this batch.*?\n\t\]\);\n)/s, "$2$1"],
 	],
 	"the sweep ignores age": [[".filter((object) => object.uploaded.getTime() / 1000 < now - 86400)", ""]],
+	"the sweep takes what is not ours": [[".filter((object) => OUR_KEY.test(object.key))", ""]],
 	// The next two go red only when midnight falls between two statements of a batch.
 	"a result PUT touches the files first, by the clock": [
 		["const [stored, , after]", "const [, stored, after]"],
