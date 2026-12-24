@@ -1,0 +1,52 @@
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+# Many small actions, so that a build can be caught in the middle.
+PARTS = ["part%d" % i for i in range(45)]
+
+[
+    cc_library(
+        name = part,
+        srcs = ["part.c"],
+        linkstatic = True,
+        local_defines = ["PART=" + part],
+    )
+    for part in PARTS
+]
+
+cc_test(
+    name = "parts_test",
+    srcs = ["parts_test.c"],
+    deps = PARTS,
+)
+
+# Its output is a directory, which Bazel sends as a Tree.
+cargo_build_script(
+    name = "generated",
+    srcs = ["build.rs"],
+)
+
+# Over 16 KB, so it lies in R2, and every program below needs it.
+rust_library(
+    name = "words",
+    srcs = ["words.rs"],
+    edition = "2021",
+    deps = [":generated"],
+)
+
+rust_test(
+    name = "words_test",
+    crate = ":words",
+)
+
+[
+    rust_binary(
+        name = "say%d" % i,
+        srcs = ["say.rs"],
+        crate_root = "say.rs",
+        edition = "2021",
+        deps = [":words"],
+    )
+    for i in range(4)
+]

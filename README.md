@@ -8,8 +8,8 @@
 
 A Bazel remote cache on Cloudflare: one Worker, files in R2, index in D1.
 
-**Not usable yet.** There is no release, and real Bazel has not run against it. What
-follows is how it is meant to be used.
+**Not usable yet.** There is no release. CI runs Bazel 9.4.0 and 8.9.0 against it with
+the flags below, on local storage.
 
 A companion to [forgehand](https://gitlab.com/dunn.dev/forgehand).
 
@@ -70,10 +70,17 @@ Limits:
   token. Only a rule in front of the Worker stops a flood; keep one ready.
 - `--experimental_circuit_breaker_strategy=failure` makes a refused build stop asking
   after about a dozen errors. The price: any dozen early errors cost that build the cache.
+  This needs Bazel 9. Bazel 8 takes the flag, but goes on asking after a refusal.
+- A refused build stays green and warns once with the reason: no valid token, a token that
+  may only read, or the month's requests used up. Bazel 9 adds a line when it stops asking.
+  Bazel 8 may add a few lists of failed transfers that repeat the reason; that a
+  token may only read is said only there. A netrc file that Bazel cannot read, or a token
+  that expires in mid-build, ends the same way.
 - Files over 100 MB are not cached; the upload is a warning.
 - Keep `--remote_download_outputs=all`. With it, when a file is missing from the
   cache, the action runs locally without a word, and other cache errors only warn.
-  With Bazel's default a missing file can fail the build.
+  Bazel's default mode ran the action again in our tests, but
+  [an open bug](https://github.com/bazelbuild/bazel/issues/33831) in it can fail the build.
 - Pin the C toolchain. Bazel does not see a different system linker at the same path.
 - Build releases with `--remote_accept_cached=false`: whoever can run code in main's
   job can put any output into the cache.
