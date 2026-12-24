@@ -36,7 +36,7 @@ The examples set up one project, `my-app`. Its name appears in capitals with `_`
 1. Get the code, log in, and make the two stores. When Wrangler offers to change your configuration, answer no. Note
    the `database_id` that it prints.
    ```sh
-   git clone --branch v0.1.0 https://gitlab.com/dunn.dev/stockhand.git
+   git clone --branch v0.2.0 https://gitlab.com/dunn.dev/stockhand.git
    cd stockhand
    git switch -c deploy  # your own branch, for your configuration
    npm ci --ignore-scripts
@@ -97,7 +97,7 @@ curl -i --netrc "https://cache.example.com/my-app/cas/$(printf %064d 0)"
 curl -i -u "ann:wrong" "https://cache.example.com/my-app/cas/$(printf %064d 0)"
 ```
 
-1. `/healthz` answers 200 with `"version":"0.1.0"`. A 503 means that no project is set, one is
+1. `/healthz` answers 200 with `"version":"0.2.0"`. A 503 means that no project is set, one is
    misconfigured, or its [hourly run is late](docs/reference.md#healthz).
 2. Your token gets 404 `not stored`: the token is right, only the file is missing. A 401 here means that the token,
    its hash or the project's name is wrong.
@@ -152,7 +152,7 @@ A mistake in `ci_rules` or a missing `HOST` looks like a 401 to Bazel;
 | Warning | Cause | What to do |
 | --- | --- | --- |
 | 401 `no valid token` | Bazel sent no token, or a wrong or expired one | Check the `netrc` file. In CI, check `aud` and the `project_id` in `ci_rules`, then the log |
-| 403 `this token may only read` | A person, or a job that no write rule matches, uploads | Use `--config=main` only in the job on main, and check that main is protected |
+| 403 `this token may only read` | A person, or a job that no write rule matches, uploads | Use `--config=main` only in the job on main, and check that main is protected. With a [farm](docs/reference.md#farm), the job's runner must be in it |
 | 413 | A file or result is over a [limit](#limits) | Tag the action `no-remote-cache-upload` |
 | 507 | A limit is reached, or the cache is being emptied | The message says which, and when it ends. See [limits](docs/operations.md#when-a-limit-is-reached) |
 | 503 | The configuration is wrong, or Cloudflare or GitLab failed | Read the log |
@@ -164,10 +164,13 @@ A mistake in `ci_rules` or a missing `HOST` looks like a 401 to Bazel;
 | Files in R2 | 30 GB | `max_bytes` |
 | Uploads of files over 16 KiB, a month | 300,000 | `max_puts` |
 | Requests with a valid token, a month | 3 million | `max_requests` |
+| Rows written to D1, a month | 5 million | `max_rows` |
 | One file | 100 MB on a Free or Pro domain | your [domain's Cloudflare plan](https://developers.cloudflare.com/workers/platform/limits/) |
 
-The `max_` settings stand beside `readers` in the project's JSON. Near a storage limit, the hourly run deletes what
-was unused the longest. A few [fixed limits](docs/reference.md#fixed-limits) apply too.
+The `max_` settings stand beside `readers` in the project's JSON. The three limits for a month also allow at most a
+tenth of it each day. Near a storage limit, the hourly run deletes what was unused the longest. A few
+[fixed limits](docs/reference.md#fixed-limits) apply too. To see what is used, and an estimate of the cost, ask
+`curl --netrc https://cache.example.com/my-app/usage`.
 
 ## Upgrade
 
@@ -185,7 +188,7 @@ npx wrangler deploy
 ## More
 
 - [Reference](docs/reference.md): every setting, answer and log field, and a second project or person.
-- [Operations](docs/operations.md): limits, cost, emptying the cache, removing a project.
+- [Operations](docs/operations.md): limits, cost, keeping strangers out, emptying the cache, removing a project.
 - Help: [open an issue](https://gitlab.com/dunn.dev/stockhand/-/work_items), or report a vulnerability as
   [SECURITY.md](SECURITY.md) says. To change the code, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - License: [MIT](LICENSE). [forgehand](https://gitlab.com/dunn.dev/forgehand) is an optional companion project.
