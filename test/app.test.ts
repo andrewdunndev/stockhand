@@ -775,6 +775,15 @@ describe("the limits of a month and of a day", () => {
 		expect([await hashes("results"), await hashes("files")]).toEqual([[ACTION], [file]]);
 	});
 
+	it("opens for writes in a new month", async () => {
+		await db.exec(`${MONTH} rows = 2000`);
+		const path = `cas/${await sha256(small("a"))}`;
+		expect((await put(path, small("a"))).status).toBe(507);
+		await db.exec(`${MONTH} month = '2020-01'`);
+		await tick(env);
+		expect((await put(path, small("a"))).status).toBe(200);
+	});
+
 	it("still lets the hourly run delete, and opens on another day", async () => {
 		const old = await store(small("old"));
 		await day("*", "rows", 200);
@@ -950,6 +959,20 @@ describe("a farm", () => {
 			},
 		};
 		expect(by(await ask(path, bob, later))).toEqual(["ann", "!"]);
+	});
+
+	it("does not confirm another result that took the place of the compared one", async () => {
+		const [first, other] = [await result("a"), await result("b")];
+		await ask(path, ann, first);
+		env.DB_ONE = {
+			prepare: (sql: string) => db.prepare(sql),
+			batch: async (statements: D1PreparedStatement[]) => {
+				await db.prepare("UPDATE results SET body = ?1").bind(other).run();
+				return db.batch(statements);
+			},
+		};
+		expect(by(await ask(path, bob, first))).toEqual(["ann", null]);
+		expect(await lines("results")).toMatchObject([{ body: [...other], confirmed: "" }]);
 	});
 
 	it("treats a removed member's results as absent, replaces and deletes them, and keeps the files", async () => {

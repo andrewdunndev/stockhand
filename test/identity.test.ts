@@ -162,6 +162,14 @@ describe("a CI job's ID token", () => {
 		expect(await count()).toBe(1);
 	});
 
+	it("gives a reader's own limit on requests a day", async () => {
+		const hash = await sha256(new TextEncoder().encode("ann's token"));
+		config.readers = [{ name: "ann", sha256: hash, max_requests_day: 5 }];
+		const headers = { Authorization: `Basic ${btoa("ann:ann's token")}` };
+		const request = new Request("https://cache.test/one/usage", { headers });
+		expect(await identify(request, config, null)).toMatchObject({ who: "ann", maxRequestsDay: 5 });
+	});
+
 	describe("with a farm", () => {
 		/** As GitLab sends it: the runner's ID is a number, all other IDs are strings. */
 		const ON = { runner_id: 201, runner_environment: "self-hosted" };

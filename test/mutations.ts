@@ -145,6 +145,10 @@ export const probes: Record<string, Edit[]> = {
 		["if (!differs && confirmed) return known;", ""],
 		["AND confirmed = '' AND", "AND"],
 	],
+	"a result that was not compared is confirmed": [
+		["WHERE hash = ?2 AND body = ?3 AND confirmed = ''", "WHERE hash = ?2 AND ?3 = ?3 AND confirmed = ''"],
+	],
+	"a new month goes on with the old month's rows": [["puts = 0, requests = 0, rows = 0", "puts = 0, requests = 0"]],
 	"a small batch is always counted": [["p.random() * SAMPLE < rows", "0 < rows"]],
 	"a large batch counts as 1,000 rows": [["Math.max(rows, SAMPLE)", "SAMPLE"]],
 	"the epoch does not name who was removed": [["JSON.stringify([p.removed.toSorted(),", "JSON.stringify(["]],
@@ -176,6 +180,10 @@ export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
 		edits: [['number(value, 4) ? "executable" : "file"', '"file"']],
 	},
 	"the size is not compared": { file: "result.ts", edits: [[/, \$\{size\} bytes/, ""]] },
+	"a reader's own limit is not passed on": {
+		file: "identity.ts",
+		edits: [['who: name, writer: "", maxRequestsDay }', 'who: name, writer: "" }']],
+	},
 	"stdout is compared": {
 		file: "result.ts",
 		edits: [
