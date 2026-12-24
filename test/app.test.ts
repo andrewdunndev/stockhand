@@ -126,7 +126,8 @@ describe("who may do what", () => {
 		await ship(path, { headers: basic("ann's token") });
 		expect(log).toHaveBeenCalledTimes(1);
 		const line = String(log.mock.calls[0][0]);
-		expect(JSON.parse(line)).toMatchObject({ project: "one", who: "ann", kind: "cas", method: "GET", status: 404 });
+		const told = { project: "one", who: "ann", kind: "cas", hash: ACTION, method: "GET", status: 404 };
+		expect(JSON.parse(line)).toMatchObject(told);
 		expect(line).not.toContain("token");
 	});
 });

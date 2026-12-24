@@ -91,7 +91,7 @@ async function route(request: Request, env: Env, identify: Identify, sampled: bo
 	if (pathname === "/healthz" && request.method === "GET") return health(env);
 	const [, name, kind, hash] = ROUTE.exec(pathname) ?? [];
 	if (!name) return { status: 404, outcome: "no such path, use /<project>/ac/<sha256> or /<project>/cas/<sha256>" };
-	Object.assign(line, { project: name, kind });
+	Object.assign(line, { project: name, kind, hash });
 	const put = request.method === "PUT";
 	if (!put && request.method !== "GET") return { status: 405, outcome: "only GET and PUT" };
 
