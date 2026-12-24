@@ -31,9 +31,10 @@ part that is refused.
 To raise a limit, change the number in the project's JSON and deploy. A project that is `full` opens
 with the next hourly run.
 
-An hourly run makes room when a project uses more than 90% of `max_bytes`. Once a day it does the
-same for the 1.5 GB. It deletes the entries that were unused the longest until 80% is left. It never
-deletes what was used in the last 2 days, so a project whose builds of 2 days do not fit needs a
+An hourly run makes room when a project uses more than 90% of `max_bytes`. The 1.5 GB is measured
+only by the first run of each day (UTC), so a very large first fill can pass it until the next day.
+Making room deletes the entries that were unused the longest until 80% is left. It never deletes
+what was used today or yesterday (UTC), so a project whose builds of 2 days do not fit needs a
 higher `max_bytes`.
 
 `max_requests` counts only requests with a valid token, by a sample of one in 1,000. The number is
@@ -48,6 +49,11 @@ Prices are Cloudflare's, as of December 2026, and can change.
   that, less what your other Workers use.
 - [R2](https://developers.cloudflare.com/r2/pricing/) charges for storage and operations.
   `max_bytes` and `max_puts` bound the storage and the uploads.
+- [D1](https://developers.cloudflare.com/d1/platform/pricing/) charges for storage and for rows
+  written. The plan includes 5 GB and 50 million rows a month for the whole account. Past them, a GB
+  costs 0.75 USD a month and a million rows 1 USD. Each file writes about two rows on every day that a
+  build uses it: 100,000 files used daily write about 6 million rows a month. No `max_` setting
+  limits the rows.
 - A refused request is billed too, about 0.32 USD a million past the included ones. That holds
   without a token as well, and no `max_` setting stops it.
 - Every request, also a refused one, writes at least one event to the Workers log. The plan includes

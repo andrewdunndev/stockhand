@@ -85,7 +85,7 @@ The limits that you can change are in the [README](../README.md#limits). These a
 
 | What | Limit | Past it |
 | --- | --- | --- |
-| Results and small files in D1, for each project | 1.5 GB | 507 `the cache is full` until an hourly run has made room |
+| Results and small files in D1, for each project | 1.5 GB | 507 `the cache is full` until an hourly run has made room. Measured [once a day](operations.md#when-a-limit-is-reached) |
 | One result | 1 MiB | 413 |
 | Files that one result names | 10,000 | 413 |
 | The listing of one output directory | 16 MiB | 413 |
