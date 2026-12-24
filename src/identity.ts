@@ -8,6 +8,7 @@ const KEYS_MAX_AGE = 3600_000;
 const KEYS_PAUSE = 10_000;
 const KEYS_TIMEOUT = 5000;
 const KEYS_AT_ONCE = 4;
+const KEYS_LOOK = 100;
 
 /** A CI job gets `access` when its ID token has every one of `claims`. */
 export interface CiRule {
@@ -106,11 +107,19 @@ const gitlabKey: JWTVerifyGetKey = async (header, token) => {
 async function fetchKeys(): Promise<void> {
 	const now = Date.now();
 	if (now - tried < KEYS_PAUSE) return;
-	// Without keys, a few requests may ask at once: in a Worker they cannot wait for one another's fetch.
+	// Without keys, a few requests may ask at once: in a Worker they cannot await one another's fetch.
 	if (keys) tried = now;
 	// By age, since a request that is cut off never takes its own entry out.
 	asking = asking.filter(({ since }) => now - since < KEYS_TIMEOUT);
-	if (asking.length >= KEYS_AT_ONCE) return;
+	if (asking.length >= KEYS_AT_ONCE) {
+		// Bazel opens many connections at once, and may drop the cache after a few errors. So look, on
+		// this request's own timer, until one of the others has the keys or has failed.
+		const before = tried;
+		while (!keys && tried === before && Date.now() - now < KEYS_TIMEOUT) {
+			await new Promise((resolve) => setTimeout(resolve, KEYS_LOOK));
+		}
+		return;
+	}
 	const mine = { since: now };
 	asking.push(mine);
 	try {

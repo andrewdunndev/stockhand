@@ -260,6 +260,28 @@ describe("GitLab's keys", () => {
 		expect(await put(await token())).toBe(200);
 	});
 
+	it("lets a burst of 100 in on a slow first fetch, with at most 4 fetches", async () => {
+		keys.mockImplementation(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 1000));
+			return Response.json({ keys: [jwk] });
+		});
+		const main = await token();
+		const answers = await Promise.all(Array.from({ length: 100 }, () => get(main)));
+		expect(new Set(answers)).toEqual(new Set([404]));
+		expect(keys.mock.calls.length).toBeLessThanOrEqual(4);
+	});
+
+	it("ends the wait at once when a fetch fails", async () => {
+		keys.mockImplementation(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			throw new Error("down");
+		});
+		const [main, start] = [await token(), Date.now()];
+		const answers = await Promise.all(Array.from({ length: 20 }, () => get(main)));
+		expect(new Set(answers)).toEqual(new Set([503]));
+		expect(Date.now() - start).toBeLessThan(2000);
+	});
+
 	it("asks again when 4 fetches were cut off and never ended", async () => {
 		keys.mockImplementation(() => new Promise(() => {}));
 		for (let i = 0; i < 4; i++) void put(await token());
