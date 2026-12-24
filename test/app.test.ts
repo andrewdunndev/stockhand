@@ -375,7 +375,7 @@ describe("caps", () => {
 		["emptying = 1, full = 1, puts = 9", ["is being emptied", "is being emptied", "is being emptied"]],
 		["full = 1, puts = 9", ["is full,", "is full,", "is full,"]],
 		["puts = 9, bytes = 90000", ["stored", "higher max_puts", "stored"]],
-		["bytes = 90000", ["stored", "max_bytes is higher", "stored"]],
+		["bytes = 90000", ["stored", "does not fit under max_bytes, raise it", "stored"]],
 	])("says what refused a small file, a large one and a result: %s", async (columns, reasons) => {
 		Object.assign(config, { max_bytes: 100_000, max_puts: 9 });
 		await db.exec(`UPDATE state SET ${columns}`);

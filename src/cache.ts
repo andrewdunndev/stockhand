@@ -59,7 +59,7 @@ const EMPTIED = refuse("the cache is being emptied, it takes files again when an
 const FULL = refuse(`the cache is full, it takes files again when an hourly run finds enough unused for ${GRACE} days`);
 const NO_PUTS = refuse("the project's large uploads for this month are used up, until next month or a higher max_puts");
 const NO_ROOM = refuse(
-	`the file does not fit under max_bytes, until an hourly run finds enough unused for ${GRACE} days or max_bytes is higher`,
+	`the file does not fit under max_bytes, raise it or wait: near that limit an hourly run drops what is unused for ${GRACE} days`,
 );
 
 /** Why a batch stored nothing, from the state it read itself: a later look may find another. */
