@@ -1,3 +1,5 @@
+![hero](hero.svg)
+
 # stockhand
 
 [![pipeline](https://gitlab.com/dunn.dev/stockhand/badges/main/pipeline.svg)](https://gitlab.com/dunn.dev/stockhand/-/pipelines)
