@@ -12,6 +12,7 @@ const stores = testEnv as unknown as {
 	MIGRATIONS: D1Migration[];
 	DB_ONE: D1Database;
 	DB_TWO: D1Database;
+	DB_NEW: D1Database;
 	BUCKET_ONE: R2Bucket;
 	BUCKET_TWO: R2Bucket;
 };
@@ -169,6 +170,25 @@ describe("routes", () => {
 		expect(errors.mock.lastCall?.[0]).toContain(reason);
 		expect((await ship("/healthz")).status).toBe(503);
 		expect([...log.mock.calls, ...errors.mock.calls].at(-1)?.[0]).toContain(reason);
+	});
+
+	it("keeps /healthz green when a project is added, and red if its timer does not run for 3 hours", async () => {
+		await applyD1Migrations(stores.DB_NEW, stores.MIGRATIONS);
+		env = { PROJECT_NEW: config, DB_NEW: stores.DB_NEW, BUCKET_NEW: stores.BUCKET_TWO };
+		expect((await ship("/healthz")).status).toBe(200);
+		await stores.DB_NEW.exec("UPDATE state SET last_run = last_run - 10900");
+		expect((await ship("/healthz")).status).toBe(503);
+	});
+
+	it("says how to repair a state table without its row", async () => {
+		await db.exec("DELETE FROM state");
+		await tick(env);
+		expect((await ship("/healthz")).status).toBe(503);
+		expect((await put(`cas/${await sha256(small("a"))}`, small("a"))).status).toBe(503);
+		expect((await put(`ac/${ACTION}`, actionResult([]))).status).toBe(503);
+		const lines = [...log.mock.calls, ...errors.mock.calls].flat().map(String);
+		const repair = "run INSERT INTO state DEFAULT VALUES";
+		expect(lines.filter((line) => line.includes(repair))).toHaveLength(4);
 	});
 
 	it("answers /healthz with the version, and red until every timer has run", async () => {

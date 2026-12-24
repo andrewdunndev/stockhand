@@ -35,4 +35,5 @@ CREATE TABLE state (
   swept INTEGER NOT NULL DEFAULT 0,
   last_run INTEGER NOT NULL DEFAULT 0
 );
-INSERT INTO state DEFAULT VALUES;
+-- A new project counts as run, so that it is not overdue before its first hour.
+INSERT INTO state (last_run) VALUES (unixepoch());

@@ -64,6 +64,12 @@ export async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 	return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
 }
 
+/** The row of `state`, which every query on that table must find. */
+function only<T>(row: T | null | undefined): T {
+	if (!row) throw new Error("the state table has no row, run INSERT INTO state DEFAULT VALUES");
+	return row;
+}
+
 /** Adds the requests that one chosen request stands for. */
 export async function countRequests(p: Project, number: number): Promise<void> {
 	await p.db.prepare("UPDATE state SET requests = requests + ?1").bind(number).run();
@@ -95,7 +101,7 @@ export async function putFile(p: Project, hash: string, size: number, body: Read
 				NOT emptying AND EXISTS (SELECT 1 FROM files WHERE hash = ?1) AS known FROM state`)
 			.bind(hash, p.maxRequests, p.maxPuts),
 	]);
-	const state = after.results[0];
+	const state = only(after.results[0]);
 	if (state.spent) return SPENT;
 	if (state.known) {
 		if (!small) await body?.pipeTo(new WritableStream());
@@ -196,7 +202,7 @@ export async function putResult(p: Project, hash: string, body: Uint8Array): Pro
 		p.db.prepare("SELECT requests >= ?1 AS spent, emptying, full FROM state").bind(p.maxRequests),
 	]);
 	if (stored.meta.changes) return { status: 200, outcome: "stored", from: "d1" };
-	return refusal(after.results[0], missing);
+	return refusal(only(after.results[0]), missing);
 }
 
 export async function getResult(p: Project, hash: string): Promise<Answer> {
@@ -230,7 +236,7 @@ export async function maintain(p: Project): Promise<Record<string, number | null
 		p.db.prepare(`UPDATE state SET puts = 0, requests = 0, month = ${MONTH} WHERE month <> ${MONTH}`),
 		p.db.prepare(`SELECT unixepoch() AS now, ${TODAY} AS today, emptying FROM state`),
 	]);
-	const { now, today, emptying } = results[0];
+	const { now, today, emptying } = only(results[0]);
 	let deleted = 0;
 	if (emptying) {
 		deleted += await remove(p, Number.MAX_SAFE_INTEGER, 1);
@@ -341,6 +347,5 @@ export async function condition(p: Project): Promise<{ age: number; spent: numbe
 		.prepare("SELECT unixepoch() - last_run AS age, requests >= ?1 AS spent FROM state")
 		.bind(p.maxRequests)
 		.first<{ age: number; spent: number }>();
-	if (!row) throw new Error("the state table is empty, apply the migrations");
-	return row;
+	return only(row);
 }
