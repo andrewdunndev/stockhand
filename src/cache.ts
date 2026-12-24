@@ -28,6 +28,7 @@ const GRACE = 2; // days a used row is safe; must stay above TOUCH
 const ROW = 500; // what a row costs D1 besides its bytes
 const PAGE = 1000; // rows per delete; also the most keys R2 deletes in one call
 const D1_CAP = 1.5e9;
+const OUR_KEY = /^[0-9a-f]{64}\/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/; // what putFile names an object
 const MAX_FILES = 10_000;
 const MIB = 1024 * 1024;
 const MAX_TREE = 16 * MIB;
@@ -330,13 +331,17 @@ async function remove(p: Project, cut: number, emptying: 0 | 1): Promise<number>
 	return deleted;
 }
 
-/** Deletes objects that no row names. One younger than a day may still be waiting for its row. */
+/**
+ * Deletes objects that no row names. One younger than a day may still be waiting for its row,
+ * and one whose key putFile cannot have made is someone else's.
+ */
 async function sweep(p: Project, now: number): Promise<number> {
 	let strays = 0;
 	let cursor: string | undefined;
 	do {
 		const page = await p.bucket.list({ cursor });
-		const old = page.objects.filter((object) => object.uploaded.getTime() / 1000 < now - 86400);
+		const ours = page.objects.filter((object) => OUR_KEY.test(object.key));
+		const old = ours.filter((object) => object.uploaded.getTime() / 1000 < now - 86400);
 		const { results } = await p.db
 			.prepare(`SELECT j.value AS key FROM json_each(?1) AS j WHERE NOT EXISTS
 				(SELECT 1 FROM files WHERE files.hash = substr(j.value, 1, 64) AND files.key = j.value)`)

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 388" width="640" height="620.8" role="img" font-family="IBM Plex Sans, Helvetica, Arial, sans-serif" aria-label="One Worker answers Bazel, keeps results and small files as rows in D1 and larger files as objects in R2, and cleans both up every hour so that they stay under their caps.">
+  <defs>
+    <marker id="where-a-request-goes-arrow" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="7" refX="9" refY="3.5" orient="auto"><path d="M0,0 L9,3.5 L0,7 Z" fill="#404040"/></marker>
+    <marker id="where-a-request-goes-arrow-moss" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="7" refX="9" refY="3.5" orient="auto"><path d="M0,0 L9,3.5 L0,7 Z" fill="#4a6741"/></marker>
+  </defs>
+  <g font-family="IBM Plex Sans, Helvetica, Arial, sans-serif">
+    <rect x="0.5" y="0.5" width="399" height="387" rx="6" fill="#ffffff" stroke="#e0e0e0"/>
+    <!-- zones -->
+    <rect x="16" y="92" width="368" height="280" rx="8" fill="#f4f4f4" stroke="#e0e0e0" stroke-dasharray="4 4"/>
+    <rect x="28" y="86" width="64" height="12" fill="#ffffff"/>
+    <text x="60" y="95" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" letter-spacing="0.08em" fill="#707070">CLOUDFLARE</text>
+    <!-- arrows, under every label and node -->
+    <path d="M200,60 V112" fill="none" stroke="#4a6741" stroke-width="1.5" marker-end="url(#where-a-request-goes-arrow-moss)"/>
+    <path d="M112,164 V208" fill="none" stroke="#404040" stroke-width="1.5" marker-end="url(#where-a-request-goes-arrow)"/>
+    <path d="M288,164 V208" fill="none" stroke="#404040" stroke-width="1.5" marker-end="url(#where-a-request-goes-arrow)"/>
+    <path d="M112,304 V260" fill="none" stroke="#404040" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#where-a-request-goes-arrow)"/>
+    <path d="M288,304 V260" fill="none" stroke="#404040" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#where-a-request-goes-arrow)"/>
+    <!-- labels, each on its own ground -->
+    <rect x="208" y="72" width="116" height="12" fill="#ffffff"/>
+    <text x="208" y="81" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" fill="#404040">reads and writes, HTTPS</text>
+    <rect x="120" y="178" width="100" height="12" fill="#f4f4f4"/>
+    <text x="120" y="187" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" fill="#404040">results, small files</text>
+    <rect x="296" y="178" width="60" height="12" fill="#f4f4f4"/>
+    <text x="296" y="187" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" fill="#404040">larger files</text>
+    <rect x="120" y="278" width="60" height="12" fill="#f4f4f4"/>
+    <text x="120" y="287" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" fill="#404040">deletes rows</text>
+    <rect x="296" y="278" width="56" height="12" fill="#f4f4f4"/>
+    <text x="296" y="287" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" fill="#404040">and objects</text>
+    <!-- nodes -->
+    <rect x="16" y="16" width="368" height="44" rx="6" fill="#ffffff" stroke="#e0e0e0"/>
+    <text x="200" y="35" text-anchor="middle" font-weight="600" font-size="12" fill="#404040">Bazel</text>
+    <text x="200" y="49" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="9" fill="#707070">building your project</text>
+    <rect x="32" y="112" width="336" height="52" rx="6" fill="#4a6741"/>
+    <text x="200" y="128" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" letter-spacing="0.08em" fill="#ffffff">BUILD CACHE, ONE WORKER</text>
+    <text x="200" y="143" text-anchor="middle" font-weight="600" font-size="12" fill="#ffffff">stockhand</text>
+    <text x="200" y="156" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="9" fill="#ffffff">checks the token, answers the request</text>
+    <rect x="32" y="208" width="160" height="52" rx="6" fill="#f4f4f4" stroke="#e0e0e0"/>
+    <text x="112" y="224" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" letter-spacing="0.08em" fill="#707070">DATABASE</text>
+    <text x="112" y="239" text-anchor="middle" font-weight="600" font-size="12" fill="#404040">D1</text>
+    <text x="112" y="252" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="9" fill="#707070">rows, up to 16 KiB a file</text>
+    <rect x="208" y="208" width="160" height="52" rx="6" fill="#f4f4f4" stroke="#e0e0e0"/>
+    <text x="288" y="224" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" letter-spacing="0.08em" fill="#707070">FILE STORAGE</text>
+    <text x="288" y="239" text-anchor="middle" font-weight="600" font-size="12" fill="#404040">R2</text>
+    <text x="288" y="252" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="9" fill="#707070">objects, over 16 KiB</text>
+    <rect x="32" y="304" width="336" height="52" rx="6" fill="#ffffff" stroke="#e0e0e0"/>
+    <text x="200" y="320" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="8" letter-spacing="0.08em" fill="#707070">SAME WORKER, EVERY HOUR</text>
+    <text x="200" y="335" text-anchor="middle" font-weight="600" font-size="12" fill="#0a0a0a">clean-up</text>
+    <text x="200" y="348" text-anchor="middle" font-family="IBM Plex Mono, Menlo, monospace" font-size="9" fill="#404040">near a cap, drops the longest unused</text>
+  </g>
+</svg>
