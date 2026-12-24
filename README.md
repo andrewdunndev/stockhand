@@ -87,14 +87,27 @@ Limits:
 - Build releases with `--remote_accept_cached=false`: whoever can run code in main's
   job can put any output into the cache.
 
+## Operations
+
+To drop all that a project has stored, after bad or stolen writes or when its database was
+restored, run this on its database. Reads miss and uploads get a 507 at once; the next
+hourly run deletes everything and opens the cache again. Its log line then has `emptying: 0`.
+
+```
+npx wrangler d1 execute <database> --remote --command "UPDATE state SET emptying = 1"
+```
+
+To remove a project, keep this order. Without its variable the timer skips it, and what is
+left in the bucket goes on costing money.
+
+1. Set its `readers` and `ci_rules` to `[]` and deploy, or builds fill it again.
+2. Empty it as above, and wait until the bucket is empty. Files whose upload broke off go
+   with a daily sweep once they are a day old, so that can take two days.
+3. Delete the variable and the two bindings and deploy, then delete the database and bucket.
+
 ## Development
 
-`mise install` provides Node at the pinned version.
-
-```
-npm ci --ignore-scripts
-npm run check    # lint, typecheck and test, as CI runs them
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

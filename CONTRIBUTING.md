@@ -1,7 +1,6 @@
 # Contributing to stockhand
 
-stockhand is a personal project at an early stage: the design is not settled, so
-open an issue before writing code.
+stockhand is a personal project, so open an issue before writing code.
 
 Issues and merge requests: https://gitlab.com/dunn.dev/stockhand
 
@@ -16,7 +15,12 @@ npm run typecheck   # wrangler types and tsc
 npm test            # vitest, inside the Workers runtime
 ```
 
-Run `npm run check` (all three) before opening a merge request.
+Run `npm run check` (all three) before opening a merge request. CI runs the race test for
+longer; to do the same here:
+
+```
+RACE_SEEDS=100 RACE_STEPS=2000 npm test
+```
 
 `node test/bazel/run.ts <bazel>...` lets real Bazel build `test/bazel/workspace` against the
 Worker under `wrangler dev`. It needs Linux and a C compiler; CI's `real-bazel` job runs it.
