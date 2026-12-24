@@ -77,15 +77,15 @@ real-bazel:
   stage: test
   needs: []
   timeout: 15 minutes
+  parallel:
+    matrix:
+      - BAZEL: 9.4.0
+        SHA256: f7d70d1e2a3d34957b5dfe9c6af5951d86067c3ae0da424bbd8418c01fad7685
+      - BAZEL: 8.9.0
+        SHA256: bc4b5efbaf8b1d85913fb0e6873e40e4d9b33244d30cbbbbcd1b7835d940f8fa
   script:
-    - |
-      while read -r version sha256; do
-        curl -fsSL --retry 3 -o "/tmp/bazel-$version" \
-          "https://github.com/bazelbuild/bazel/releases/download/$version/bazel-$version-linux-x86_64"
-        echo "$sha256  /tmp/bazel-$version" | sha256sum -c
-        chmod 755 "/tmp/bazel-$version"
-      done <<END
-      9.4.0 f7d70d1e2a3d34957b5dfe9c6af5951d86067c3ae0da424bbd8418c01fad7685
-      8.9.0 bc4b5efbaf8b1d85913fb0e6873e40e4d9b33244d30cbbbbcd1b7835d940f8fa
-      END
-    - node test/bazel/run.ts /tmp/bazel-9.4.0 /tmp/bazel-8.9.0
+    - curl -fsSL --retry 3 -o "/tmp/bazel-$BAZEL"
+      "https://github.com/bazelbuild/bazel/releases/download/$BAZEL/bazel-$BAZEL-linux-x86_64"
+    - echo "$SHA256  /tmp/bazel-$BAZEL" | sha256sum -c
+    - chmod 755 "/tmp/bazel-$BAZEL"
+    - node test/bazel/run.ts "/tmp/bazel-$BAZEL"
