@@ -78,6 +78,11 @@ async function store(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 }
 const keys = async () => (await bucket.list()).objects.map(({ key }) => key);
 const state = () => db.prepare("SELECT * FROM state").first<Record<string, number>>();
+/** The timer's last line about project one. */
+const ran = () =>
+	log.mock.calls
+		.map(([line]: unknown[]) => JSON.parse(String(line)))
+		.findLast((line: Record<string, unknown>) => line.kind === "timer" && line.project === "one");
 const hashes = async (table: string) =>
 	(await db.prepare(`SELECT hash FROM ${table} ORDER BY hash`).all<{ hash: string }>()).results.map((row) => row.hash);
 const age = (table: string, hash: string, days: number) =>
@@ -416,12 +421,14 @@ describe("caps", () => {
 		const file = await store(small("a"));
 		await db.prepare(`UPDATE files SET db = 1600000000, used = ${DAYS} - 1`).run();
 		await tick(env);
+		expect(ran()).toMatchObject({ full: 1, r2_bytes: 0, d1_bytes: 1.6e9, max_d1_bytes: 1.5e9 });
 		expect(await hashes("files")).toEqual([file]);
 		expect((await put(`cas/${await sha256(small("b"))}`, small("b"))).status).toBe(507);
 		expect((await put(`ac/${ACTION}`, actionResult([file]))).status).toBe(507);
 		expect((await get(`cas/${file}`)).status).toBe(200);
 		await age("files", file, 2);
 		await tick(env);
+		expect(ran()).toMatchObject({ full: 0, d1_bytes: 0, deleted: 1 });
 		await store(small("b"));
 		expect(await hashes("files")).toEqual([await sha256(small("b"))]);
 	});
@@ -589,6 +596,30 @@ describe("the month's requests", () => {
 });
 
 describe("timer", () => {
+	it("logs the state after its run with the caps, and D1's bytes only when it counted", async () => {
+		Object.assign(config, { max_bytes: 100_000, max_puts: 7 });
+		await store(large("a"));
+		const now = { full: 0, emptying: 0, r2_bytes: 20_000, max_bytes: 100_000, puts: 1, max_puts: 7 };
+		await db.exec("UPDATE state SET month = strftime('%Y-%m', 'now')");
+		await tick(env);
+		expect(ran()).toMatchObject({ ...now, d1_bytes: 500 });
+		await tick(env);
+		expect(ran()).toMatchObject(now);
+		expect(ran()).not.toHaveProperty("d1_bytes");
+	});
+
+	it("logs an emptying that it could not finish", async () => {
+		await store(small("a"));
+		await db.exec("UPDATE state SET emptying = 1");
+		// Stands for a run that is stopped, or overtaken, before the last file is gone.
+		env.DB_ONE = {
+			prepare: (sql: string) => db.prepare(sql.startsWith("DELETE FROM files") ? sql.replace("<= ?1", "< 0") : sql),
+			batch: (statements: D1PreparedStatement[]) => db.batch(statements),
+		};
+		await tick(env);
+		expect(ran()).toMatchObject({ emptying: 1 });
+	});
+
 	it("empties a project: closed at once, open after the next run", async () => {
 		const [a, b] = [await store(small("a")), await store(large("b"))];
 		await put(`ac/${ACTION}`, actionResult([a, b]));

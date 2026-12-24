@@ -221,8 +221,11 @@ export async function getResult(p: Project, hash: string): Promise<Answer> {
 	return { status: 200, outcome: "hit", body: new Uint8Array(row.body), bytes: row.body.length, from: "d1" };
 }
 
-/** The hourly run: finish an emptying, count, evict, sweep. It may die anywhere, or meet another run. */
-export async function maintain(p: Project): Promise<Record<string, number | null>> {
+/**
+ * The hourly run: finish an emptying, count, evict, sweep. It may die anywhere, or meet another run.
+ * Returns the state after it, each figure with its cap; `d1_bytes` only if the run counted.
+ */
+export async function maintain(p: Project): Promise<Record<string, number | null | undefined>> {
 	const [, { results }] = await p.db.batch<{ now: number; today: number; emptying: number }>([
 		p.db.prepare(`UPDATE state SET puts = 0, requests = 0, month = ${MONTH} WHERE month <> ${MONTH}`),
 		p.db.prepare(`SELECT unixepoch() AS now, ${TODAY} AS today, emptying FROM state`),
@@ -242,24 +245,24 @@ export async function maintain(p: Project): Promise<Record<string, number | null
 		.prepare(`SELECT swept < ?1 AS sweep FROM state WHERE swept < ?1 OR full OR bytes >= ?2 * 0.9`)
 		.bind(today, p.maxBytes)
 		.first<{ sweep: number }>();
-	let cut: number | null = null;
-	if (due) {
-		cut = await count(p);
-		if (cut !== null) {
-			deleted += await remove(p, cut, 0);
-			await count(p);
-		}
+	let counted = due && (await count(p));
+	const cut = counted?.cut ?? null;
+	if (cut !== null) {
+		deleted += await remove(p, cut, 0);
+		counted = await count(p);
 	}
 	const strays = due?.sweep ? await sweep(p, now) : 0;
 	const state = await p.db
-		.prepare("UPDATE state SET last_run = unixepoch(), swept = max(swept, ?1) RETURNING bytes, puts, requests, full")
-		.bind(due?.sweep ? today : 0)
-		.first<{ bytes: number; puts: number; requests: number; full: number }>();
-	return { ...state, max_requests: p.maxRequests, cut, deleted, strays };
+		.prepare(`UPDATE state SET last_run = unixepoch(), swept = max(swept, ?1)
+			RETURNING full, emptying, bytes AS r2_bytes, ?2 AS max_bytes, puts, ?3 AS max_puts,
+			requests, ?4 AS max_requests`)
+		.bind(due?.sweep ? today : 0, p.maxBytes, p.maxPuts, p.maxRequests)
+		.first<Record<string, number>>();
+	return { ...state, d1_bytes: counted?.db, max_d1_bytes: D1_CAP, cut, deleted, strays };
 }
 
-/** Corrects `bytes` and `full`. Returns the day up to which rows must go, or null. */
-async function count(p: Project): Promise<number | null> {
+/** Corrects `bytes` and `full`. Returns what the rows cost D1, and the day up to which they must go, or null. */
+async function count(p: Project): Promise<{ db: number; cut: number | null }> {
 	const rows = "(SELECT used, size, db FROM files UNION ALL SELECT used, 0, db FROM results)";
 	const [, { results: days }] = await p.db.batch<{ used: number; size: number; db: number; old: number }>([
 		p.db
@@ -270,16 +273,17 @@ async function count(p: Project): Promise<number | null> {
 			FROM ${rows} GROUP BY used ORDER BY used`),
 	]);
 	let size = days.reduce((sum, day) => sum + day.size, 0);
-	let db = days.reduce((sum, day) => sum + day.db, 0);
-	if (size <= p.maxBytes * 0.9 && db <= D1_CAP * 0.9) return null;
+	const total = days.reduce((sum, day) => sum + day.db, 0);
 	let cut: number | null = null;
+	if (size <= p.maxBytes * 0.9 && total <= D1_CAP * 0.9) return { db: total, cut };
+	let db = total;
 	for (const day of days) {
 		if (!day.old || (size <= p.maxBytes * 0.8 && db <= D1_CAP * 0.8)) break;
 		size -= day.size;
 		db -= day.db;
 		cut = day.used;
 	}
-	return cut;
+	return { db: total, cut };
 }
 
 /**
