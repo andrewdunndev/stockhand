@@ -31,7 +31,7 @@ describe("race", () => {
 	it.for(Object.keys(mutations))("notices when %s", { timeout: 10 * MINUTES }, async (mutation) => {
 		const app = await load(mutation);
 		let noticed: string | null = null;
-		for (let seed = 1; seed <= 40 && !noticed; seed++) noticed = await race(app, seed, 2000);
+		for (let seed = 1; seed <= 150 && !noticed; seed++) noticed = await race(app, seed, 2000);
 		console.log(`${mutation}: ${noticed}`);
 		expect(noticed).not.toBeNull();
 	});

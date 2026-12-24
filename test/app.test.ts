@@ -255,13 +255,13 @@ describe("results", () => {
 		expect((await put(`ac/${ACTION}`, new Uint8Array(1024 * 1024 + 1))).status).toBe(413);
 	});
 
-	it("writes a use down only after 3 days, and then for the files too", async () => {
+	it("writes a use down once a day, and then for the files too", async () => {
 		const file = await store(small("a"));
 		await put(`ac/${ACTION}`, actionResult([file]));
 		const days = `SELECT ${DAYS} - r.used AS result, ${DAYS} - f.used AS file FROM results r, files f`;
 		for (const [before, after] of [
-			[2, 2],
-			[3, 0],
+			[0, 0],
+			[1, 0],
 		]) {
 			await age("results", ACTION, before);
 			await age("files", file, before);
@@ -321,15 +321,29 @@ describe("caps", () => {
 		expect([(await hashes("files")).length, (await hashes("results")).length]).toEqual([5, 0]);
 	});
 
-	it("closes when all that is over the cap is younger than 4 days, serves on, and opens again", async () => {
+	it("recovers by itself when three days of uploads fill it", async () => {
+		config.max_bytes = 100_000;
+		const files: string[] = [];
+		for (let i = 0; i < 5; i++) files.push(await store(large(`${i}`)));
+		for (const [i, days] of [2, 2, 1, 1, 0].entries()) await age("files", files[i], days);
+		const next = large("next");
+		const path = `cas/${await sha256(next)}`;
+		expect((await put(path, next)).status).toBe(507);
+		await tick(env);
+		expect((await put(path, next)).status).toBe(200);
+		expect(await hashes("files")).toEqual([...files.slice(2), await sha256(next)].sort());
+		expect((await state())?.full).toBe(0);
+	});
+
+	it("closes when all that is over the cap is younger than 2 days, serves on, and opens again", async () => {
 		const file = await store(small("a"));
-		await db.prepare(`UPDATE files SET db = 1600000000, used = ${DAYS} - 3`).run();
+		await db.prepare(`UPDATE files SET db = 1600000000, used = ${DAYS} - 1`).run();
 		await tick(env);
 		expect(await hashes("files")).toEqual([file]);
 		expect((await put(`cas/${await sha256(small("b"))}`, small("b"))).status).toBe(507);
 		expect((await put(`ac/${ACTION}`, actionResult([file]))).status).toBe(507);
 		expect((await get(`cas/${file}`)).status).toBe(200);
-		await age("files", file, 4);
+		await age("files", file, 2);
 		await tick(env);
 		await store(small("b"));
 		expect(await hashes("files")).toEqual([await sha256(small("b"))]);

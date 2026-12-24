@@ -7,7 +7,7 @@ const CLOCK_TOUCH = `UPDATE files SET used = \${TODAY} WHERE used < \${TODAY} AN
 
 /** Each breaks one rule of the cache. The race test must notice every one. */
 export const mutations: Record<string, Edit[]> = {
-	"the minimum age is 0": [["const GRACE = 4;", "const GRACE = 0;"]],
+	"the minimum age is 0": [["const GRACE = 2;", "const GRACE = 0;"]],
 	"a result PUT does not count its files": [
 		["AND (SELECT count(*) FROM files WHERE hash IN (SELECT value FROM json_each(?3))) = json_array_length(?3)", ""],
 	],

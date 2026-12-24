@@ -23,8 +23,8 @@ export interface Answer {
 // transaction, and batches run one after another, so each must keep it alone.
 
 const SMALL = 16 * 1024; // up to here a file lives in its row
-const TOUCH = 3; // days before a use is written down again
-const GRACE = 4; // days a used row is safe; must stay above TOUCH
+const TOUCH = 1; // days before a use is written down again
+const GRACE = 2; // days a used row is safe; must stay above TOUCH
 const ROW = 500; // what a row costs D1 besides its bytes
 const PAGE = 1000; // rows per delete; also the most keys R2 deletes in one call
 const D1_CAP = 1.5e9;

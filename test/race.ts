@@ -159,9 +159,9 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 		if (store.emptying) {
 			for (const hash of present.keys()) if (!store.used.has(hash)) fail("something was stored during an emptying");
 		} else {
-			const young = Math.floor(latest / DAY) - 3;
+			const young = Math.floor(latest / DAY) - 1;
 			for (const [hash, used] of store.used) {
-				if (used >= young && !present.has(hash)) fail("a row went within 4 days of its last use");
+				if (used >= young && !present.has(hash)) fail("a row went within 2 days of its last use");
 			}
 		}
 		store.used = present;
@@ -201,11 +201,14 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 					objects.set(key, { bytes, uploaded: now });
 					task.stored = now;
 				}),
-			get: (key: string) =>
-				call(task, store, async () => {
+			get: (key: string) => {
+				// Between a row and its object there is time for an eviction and a new upload.
+				task.slow ||= chance(0.5);
+				return call(task, store, async () => {
 					const object = objects.get(key);
 					return object ? { body: new Response(object.bytes).body, size: object.bytes.length } : null;
-				}),
+				});
+			},
 			delete: (keys: string | string[]) =>
 				call(task, store, async () => {
 					for (const key of [keys].flat()) objects.delete(key);
@@ -295,9 +298,8 @@ export async function race(app: typeof App, seed: number, steps: number): Promis
 		return file;
 	}
 
-	/** A slow download of a file that eviction would take next. */
+	/** A download of a file that eviction would take next. */
 	async function fetchCold(task: Task, store: Store): Promise<void> {
-		task.slow = chance(0.7);
 		const [coldest] = [...store.used]
 			.filter(([hash]) => store.files.has(hash))
 			.sort((a, b) => a[1] - b[1] || random() - 0.5);
