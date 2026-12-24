@@ -1,11 +1,7 @@
-import pkg from "../package.json";
+import { type Env, serve, tick } from "./app";
+import { identify } from "./identity";
 
 export default {
-	fetch(request) {
-		const { pathname } = new URL(request.url);
-		if (request.method === "GET" && pathname === "/healthz") {
-			return Response.json({ version: pkg.version });
-		}
-		return new Response("not found\n", { status: 404 });
-	},
-} satisfies ExportedHandler;
+	fetch: (request, env, ctx) => serve(request, env, ctx, identify),
+	scheduled: (_event, env) => tick(env),
+} satisfies ExportedHandler<Env>;

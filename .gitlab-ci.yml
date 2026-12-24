@@ -59,5 +59,8 @@ test:
   stage: test
   cache:
     policy: pull-push
+  variables:
+    RACE_SEEDS: "500"
+    RACE_STEPS: "2000"
   script:
     - npm test
