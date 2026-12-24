@@ -18,6 +18,9 @@ npm test            # vitest, inside the Workers runtime
 
 Run `npm run check` (all three) before opening a merge request.
 
+`node test/bazel/run.ts <bazel>...` lets real Bazel build `test/bazel/workspace` against the
+Worker under `wrangler dev`. It needs Linux and a C compiler; CI's `real-bazel` job runs it.
+
 ## Conventions
 
 - Errors say what to do next, not only what went wrong.
