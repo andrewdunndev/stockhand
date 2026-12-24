@@ -271,6 +271,49 @@ describe("results", () => {
 	});
 });
 
+describe("midnight inside the batch that touches a result", () => {
+	const TODAY = Math.floor(Date.now() / 86_400_000);
+	/** The real database, but in batch `n` its clock shows `days(n, i)` for statement `i`. */
+	function clocked(days: (n: number, i: number) => number) {
+		type Lazy = { sql: string; args: unknown[] };
+		let batches = 0;
+		const real = ({ sql, args }: Lazy, day: number) =>
+			db.prepare(sql.replaceAll("unixepoch()", String(day * 86_400))).bind(...args);
+		const prepare = (sql: string, args: unknown[] = []) => ({
+			...{ sql, args, bind: (...args: unknown[]) => prepare(sql, args) },
+			first: () => real({ sql, args }, TODAY).first(),
+		});
+		const batch = (statements: Lazy[]) => {
+			batches++;
+			return db.batch(statements.map((one, i) => real(one, days(batches, i))));
+		};
+		env.DB_ONE = { prepare, batch };
+		return () => batches;
+	}
+	beforeEach(async () => {
+		const file = await store(small("a"));
+		await put(`ac/${ACTION}`, actionResult([file]));
+		await age("results", ACTION, 1);
+		await age("files", file, 1);
+	});
+
+	it("serves the result only with the new day, for its files too", async () => {
+		clocked((n, i) => (n === 1 && i < 2 ? TODAY : TODAY + 1));
+		expect((await get(`ac/${ACTION}`)).status).toBe(200);
+		const used = await db.prepare("SELECT r.used AS result, f.used AS file FROM results r, files f").first();
+		expect(used).toEqual({ result: TODAY + 1, file: TODAY + 1 });
+	});
+
+	it("gives up with a miss when the clock jumps back and forth", async () => {
+		const batches = clocked((n, i) => {
+			if (n > 20) throw new Error("no end");
+			return i < 2 ? TODAY : TODAY + 1;
+		});
+		expect((await get(`ac/${ACTION}`)).status).toBe(404);
+		expect(batches()).toBe(3);
+	});
+});
+
 describe("caps", () => {
 	it("refuses a large file over max_bytes, and one over max_puts until the month ends", async () => {
 		Object.assign(config, { max_bytes: 50_000, max_puts: 3 });
@@ -377,6 +420,7 @@ describe("the month's requests", () => {
 
 		await spend(LIMIT);
 		await age("files", a, 9);
+		await age("results", ACTION, 9);
 		const before = [await db.prepare("SELECT * FROM files").all(), await db.prepare("SELECT * FROM results").all()];
 		const touched = vi.fn(() => Promise.reject(new Error("a call to R2")));
 		env.BUCKET_ONE = { get: touched, put: touched, delete: touched, list: touched };
@@ -418,6 +462,19 @@ describe("the month's requests", () => {
 		await roll(1, `one/cas/${ACTION}`);
 		expect((await roll(0, `one/cas/${ACTION}`, async () => null)).status).toBe(401);
 		expect([await requests(), await requests(stores.DB_TWO)]).toEqual([2000, 0]);
+	});
+
+	it("serves a chosen request though its count cannot be written, and logs that", async () => {
+		const down = { bind: () => ({ run: () => Promise.reject(new Error("no count")) }) };
+		env.DB_ONE = {
+			prepare: (sql: string) => (sql.includes("requests + ?1") ? down : db.prepare(sql)),
+			batch: (statements: D1PreparedStatement[]) => db.batch(statements),
+		};
+		const file = await store(small("a"));
+		expect((await roll(0, `one/cas/${file}`)).status).toBe(200);
+		expect(await requests()).toBe(0);
+		expect(errors).toHaveBeenCalledTimes(1);
+		expect(String(errors.mock.lastCall)).toContain("no count");
 	});
 
 	it("chooses 1 in 1,000, to within 10% over a million", () => {

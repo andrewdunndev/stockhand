@@ -104,7 +104,11 @@ async function route(request: Request, env: Env, identify: Identify, sampled: bo
 	line.who = who.name;
 	const { project } = opened;
 	// Only now, or a stranger could use up the project's month.
-	if (sampled) await countRequests(project, SAMPLE);
+	if (sampled) {
+		await countRequests(project, SAMPLE).catch((error) => {
+			console.error(JSON.stringify({ project: name, kind: "count", error: String(error) }));
+		});
+	}
 	if (!put) return kind === "cas" ? getFile(project, hash) : getResult(project, hash);
 
 	if (who.access !== "write") return { status: 403, outcome: "this token may only read" };

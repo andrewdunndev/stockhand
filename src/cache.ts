@@ -195,8 +195,9 @@ export async function getResult(p: Project, hash: string): Promise<Answer> {
 			FROM state LEFT JOIN results ON hash = ?1 AND NOT emptying`)
 		.bind(hash, p.maxRequests);
 	let row = await read.first<Row>();
-	if (row?.stale) {
-		// The answer promises the files for a day, so it waits for this batch.
+	// The answer promises the files for a day, so it waits for a batch that midnight did not
+	// split. A clock that jumps about could split every one, so the tries are counted.
+	for (let tries = 0; row?.stale && !row.spent && tries < 3; tries++) {
 		const batch = await p.db.batch<Row>([
 			p.db.prepare(`UPDATE results SET used = ${TODAY} WHERE hash = ?1 AND used < ${TODAY}`).bind(hash),
 			p.db.prepare(TOUCH_FILES).bind(hash),
@@ -205,7 +206,7 @@ export async function getResult(p: Project, hash: string): Promise<Answer> {
 		row = batch[2].results[0];
 	}
 	if (row?.spent) return SPENT;
-	if (!row?.body) return NOT_STORED;
+	if (!row?.body || row.stale) return NOT_STORED;
 	return { status: 200, outcome: "hit", body: new Uint8Array(row.body), bytes: row.body.length, from: "d1" };
 }
 
