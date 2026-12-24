@@ -6,8 +6,8 @@
 
 A Bazel remote cache on Cloudflare: one Worker, files in R2, index in D1.
 
-**Not usable yet.** The design is still being worked out. The repository holds an
-empty Worker that answers `GET /healthz` and nothing else.
+**Not usable yet.** The Worker serves files and results to readers, keeps to its size
+caps, and refuses every write: the identity check for CI is not built.
 
 A companion to [forgehand](https://gitlab.com/dunn.dev/forgehand).
 
