@@ -63,8 +63,6 @@ export const mutations: Record<string, Edit[]> = {
 		],
 		["WHERE NOT emptying AND NOT no_rows ON CONFLICT", "WHERE NOT no_rows ON CONFLICT"],
 	],
-	// Goes red only if the race crosses the limit.
-	"a file GET stops at the limit, not a tenth above": [["limits(p, 1.1), hash)\n", "limits(p), hash)\n"]],
 
 	// The limits on rows, at each statement that a client's request runs.
 	"a file PUT touches past the limit on rows": [
@@ -112,6 +110,7 @@ export const mutations: Record<string, Edit[]> = {
  * against each, and they must fail. Those of another file than cache.ts follow below.
  */
 export const probes: Record<string, Edit[]> = {
+	"a file GET stops at the limit, not a tenth above": [["limits(p, 1.1), hash)\n", "limits(p), hash)\n"]],
 	"a comparison is written past the limit on rows": [
 		[`AND \${CONFIRMED} = '' AND \${MAY_WRITE}`, `AND \${CONFIRMED} = '' AND ?1 = ?1`],
 	],
