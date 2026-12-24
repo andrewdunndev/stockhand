@@ -77,7 +77,7 @@ The flags in the README's `.bazelrc`, and why they are there:
 | `--remote_upload_local_results=false` | Only `--config=main` uploads. A reader's upload is refused, which costs time and prints a warning |
 | `--remote_download_outputs=all` | When a file is missing from the cache, the action runs locally without a word. Bazel's default mode has [an open bug](https://github.com/bazelbuild/bazel/issues/33831) that can fail the build in that case |
 | `--remote_timeout`, `--remote_retries` | A cache that does not answer holds up the build only for a short time. Uploads get longer |
-| `--experimental_circuit_breaker_strategy=failure` | A refused build stops asking, see [refused builds](operations.md#refused-builds) |
+| `--experimental_circuit_breaker_strategy=failure` | On Bazel 9, a refused build stops asking, see [refused builds](operations.md#refused-builds) |
 
 ## Fixed limits
 
@@ -138,6 +138,9 @@ Other lines by their `kind`:
 | `config` | Why CI jobs are refused: a mistake in `ci_rules`, or no `HOST` |
 | `keys` | The public keys of gitlab.com could not be fetched |
 | `count` | A request could not be counted |
+
+A line with `key` and no `kind` means that a file was missing from the bucket. Its entry is dropped,
+and `key` is its name in the bucket.
 
 The `timer` line has the state after the run:
 

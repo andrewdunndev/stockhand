@@ -31,9 +31,10 @@ part that is refused.
 To raise a limit, change the number in the project's JSON and deploy. A project that is `full` opens
 with the next hourly run.
 
-An hourly run makes room when a project uses more than 90% of `max_bytes` or of the 1.5 GB. It
-deletes the entries that were unused the longest until 80% is left. It never deletes what was used
-in the last 2 days, so a project whose builds of 2 days do not fit needs a higher `max_bytes`.
+An hourly run makes room when a project uses more than 90% of `max_bytes`. Once a day it does the
+same for the 1.5 GB. It deletes the entries that were unused the longest until 80% is left. It never
+deletes what was used in the last 2 days, so a project whose builds of 2 days do not fit needs a
+higher `max_bytes`.
 
 `max_requests` counts only requests with a valid token, by a sample of one in 1,000. The number is
 right to a few percent.
@@ -63,8 +64,8 @@ go on without the cache.
 A build that is refused stays green and warns with the reason. An unreadable `netrc` file, and a
 token that expires during a build, end the same way.
 
-`--experimental_circuit_breaker_strategy=failure` makes such a build stop asking after about a dozen
-errors. The price is that any dozen early errors cost that build the cache.
+On Bazel 9, `--experimental_circuit_breaker_strategy=failure` makes such a build stop asking after
+about a dozen errors. The price is that any dozen early errors cost that build the cache.
 
 - Bazel 9 adds one line when it stops asking: `Call not executed due to a high failure rate`.
 - Bazel 8 takes the flag, but goes on asking after a refusal. It may add lists of failed transfers

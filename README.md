@@ -9,18 +9,7 @@
 stockhand is a remote cache for [Bazel](https://bazel.build) that runs in your own Cloudflare account. Your GitLab
 CI job on the main branch stores what it built, and every other build downloads it instead of building it again.
 
-```mermaid
-flowchart LR
-  bazel["Bazel, in CI or on a laptop"] -->|"reads, uploads"| worker["stockhand, a Cloudflare Worker"]
-  worker -->|"checks a CI job's token"| gitlab["gitlab.com public keys"]
-  worker -->|"results, small files"| d1[("D1 database")]
-  worker -->|"files over 16 KiB"| r2[("R2 bucket")]
-  timer["Hourly run of the Worker"] -->|"deletes the longest unused"| d1
-  timer --> r2
-```
-
-Bazel talks only to the Worker, which keeps results and small files in a database (D1) and larger files in a bucket
-(R2), and an hourly run keeps both under your limits.
+![One Worker answers Bazel, keeps results and small files as rows in D1 and larger files as objects in R2, and cleans both up every hour so that they stay under their caps.](diagrams/where-a-request-goes.svg)
 
 ## Is it for you?
 
@@ -108,7 +97,8 @@ curl -i --netrc "https://cache.example.com/my-app/cas/$(printf %064d 0)"
 curl -i -u "ann:wrong" "https://cache.example.com/my-app/cas/$(printf %064d 0)"
 ```
 
-1. `/healthz` answers 200 with `"version":"0.1.0"`. A 503 means that no project is set, or one is misconfigured.
+1. `/healthz` answers 200 with `"version":"0.1.0"`. A 503 means that no project is set, one is
+   misconfigured, or its [hourly run is late](docs/reference.md#healthz).
 2. Your token gets 404 `not stored`: the token is right, only the file is missing. A 401 here means that the token,
    its hash or the project's name is wrong.
 3. The wrong token gets 401 `no valid token for this project`.
@@ -155,8 +145,9 @@ toolchain: Bazel does not notice a different system linker at the same path.
 ## When it does not work
 
 A build that the cache refuses stays green, builds locally, and warns with the reason. To see more, run `npx
-wrangler tail` in your clone and repeat the request. A mistake in `ci_rules` or a missing `HOST` looks like a 401 to
-Bazel; [the log](docs/operations.md#read-the-log) has the reason.
+wrangler tail` in your clone and repeat the request. A 401 is [mostly not logged](docs/operations.md#read-the-log).
+A mistake in `ci_rules` or a missing `HOST` looks like a 401 to Bazel;
+[the log](docs/operations.md#read-the-log) has the reason.
 
 | Warning | Cause | What to do |
 | --- | --- | --- |
