@@ -73,7 +73,7 @@ Limits:
   This needs Bazel 9. Bazel 8 takes the flag, but goes on asking after a refusal.
 - A refused build stays green and warns once with the reason: no valid token, a token that
   may only read, or the month's requests used up. Bazel 9 adds a line when it stops asking.
-  Bazel 8 may add up to a few lists of failed transfers that repeat the reason; that a
+  Bazel 8 may add a few lists of failed transfers that repeat the reason; that a
   token may only read is said only there. A netrc file that Bazel cannot read, or a token
   that expires in mid-build, ends the same way.
 - Files over 100 MB are not cached; the upload is a warning.
