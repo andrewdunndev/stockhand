@@ -110,7 +110,7 @@ describe("who may do what", () => {
 		expect(new Set(await Promise.all(answers.map((answer) => answer.text()))).size).toBe(1);
 	});
 
-	it("lets nobody write through the Worker as shipped", async () => {
+	it("lets no read token write, whatever the config says", async () => {
 		const bytes = small("mine");
 		const init = { method: "PUT", body: bytes };
 		const target = `/one/cas/${await sha256(bytes)}`;

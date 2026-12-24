@@ -12,7 +12,7 @@ import {
 } from "./cache";
 import type { Config, Identify } from "./identity";
 
-/** For each project `my-app`: a JSON variable PROJECT_MY_APP, a database DB_MY_APP, a bucket BUCKET_MY_APP. */
+/** For each project `my-app`: a JSON variable PROJECT_MY_APP, a database DB_MY_APP, a bucket BUCKET_MY_APP. For all: HOST. */
 export type Env = Record<string, unknown>;
 
 const ROUTE = /^\/([a-z][a-z0-9-]*)\/(ac|cas)\/([0-9a-f]{64})$/;
@@ -56,7 +56,7 @@ async function respond(request: Request, env: Env, identify: Identify): Promise<
 		answer = await route(request, env, identify, line);
 	} catch (error) {
 		line.error = String(error);
-		answer = { status: 503, outcome: "the cache could not reach its storage, try again later" };
+		answer = { status: 503, outcome: "the cache could not reach its storage or GitLab's keys, try again later" };
 	}
 	const { body, ...rest } = answer;
 	console.log(JSON.stringify({ ...line, ...rest, ms: Date.now() - start }));
@@ -81,7 +81,9 @@ async function route(request: Request, env: Env, identify: Identify, line: Line)
 
 	// An unknown project looks like a bad token, so that names do not leak.
 	const opened = open(env, name);
-	const who = opened && (await identify(request, opened.config));
+	// From the config: the request's host is the client's word.
+	const audience = typeof env.HOST === "string" ? `https://${env.HOST}/${name}` : null;
+	const who = opened && (await identify(request, opened.config, audience));
 	if (!who) return { status: 401, outcome: "no valid token for this project, check the netrc entry for this host" };
 	line.who = who.name;
 	const { project } = opened;

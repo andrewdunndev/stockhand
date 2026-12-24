@@ -6,10 +6,63 @@
 
 A Bazel remote cache on Cloudflare: one Worker, files in R2, index in D1.
 
-**Not usable yet.** The Worker serves files and results to readers, keeps to its size
-caps, and refuses every write: the identity check for CI is not built.
+**Not usable yet.** There is no release, and real Bazel has not run against it. What
+follows is how it is meant to be used.
 
 A companion to [forgehand](https://gitlab.com/dunn.dev/forgehand).
+
+## Setup
+
+With the cache at `cache.example.com` and a project `my-app`, the Worker has two
+variables: `HOST` is `cache.example.com`, and `PROJECT_MY_APP` is JSON like this.
+
+```json
+{"readers": [{"name": "ann", "sha256": "<SHA-256 of her token, in hex>"}],
+ "ci_rules": [
+  {"issuer": "https://gitlab.com", "access": "read", "claims": {"project_id": "123"}},
+  {"issuer": "https://gitlab.com", "access": "write", "claims": {"project_id": "123",
+   "ref_path": "refs/heads/main", "ref_type": "branch", "ref_protected": "true",
+   "pipeline_source": "push"}}]}
+```
+
+The project's `.bazelrc`:
+
+```
+build --remote_cache=https://cache.example.com/my-app
+build --remote_upload_local_results=false --remote_download_outputs=all
+build --remote_timeout=10s --remote_retries=2
+build:main --remote_upload_local_results=true --remote_timeout=60s
+```
+
+A person's `~/.netrc`, with mode 600. Such a token can never write:
+
+```
+machine cache.example.com login ann password <token>
+```
+
+The GitLab job on main. It stores no secret; its ID token ends with `timeout:`, or
+after 5 minutes without one, and the rest of the build then runs uncached:
+
+```yaml
+build:
+  rules: [{if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"}]
+  timeout: 30 minutes
+  id_tokens:
+    CACHE_TOKEN: {aud: "https://cache.example.com/my-app"}
+  script:
+    - export NETRC="$(mktemp)"; trap 'rm -f "$NETRC"' EXIT
+    - echo "machine cache.example.com login ci password $CACHE_TOKEN" > "$NETRC"
+    - bazel build --config=main //...
+```
+
+Limits:
+
+- Files over 100 MB are not cached; the upload is a warning.
+- Keep `--remote_download_outputs=all`. With it a file missing from the cache is a
+  warning and the action runs locally; with Bazel's default it can fail the build.
+- Pin the C toolchain. Bazel does not see a different system linker at the same path.
+- Build releases with `--remote_accept_cached=false`: whoever can run code in main's
+  job can put any output into the cache.
 
 ## Development
 

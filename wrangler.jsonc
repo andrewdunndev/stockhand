@@ -5,5 +5,7 @@
 	"compatibility_date": "2026-12-01",
 	"workers_dev": false,
 	"preview_urls": false,
-	"observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": true } }
+	"triggers": { "crons": ["0 * * * *"] },
+	// The Worker logs its own line per request; Cloudflare's would double the count that is billed.
+	"observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } }
 }
