@@ -14,6 +14,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { type Env, serve } from "../src/app";
 import { sha256 } from "../src/cache";
 import type { CiRule, Config, Identify } from "../src/identity";
+import { actionResult } from "./messages";
 
 const stores = testEnv as unknown as {
 	MIGRATIONS: D1Migration[];
@@ -24,6 +25,7 @@ const stores = testEnv as unknown as {
 };
 const ISSUER = "https://gitlab.com";
 const BODY = new TextEncoder().encode("built on main");
+const RESULT = actionResult([]);
 /** What GitLab says about a push to protected main. */
 const MAIN = {
 	project_id: "42",
@@ -125,6 +127,36 @@ describe("a CI job's ID token", () => {
 		expect(await get(password)).toBe(404);
 		config.ci_rules = [write];
 		expect(await get(password)).toBe(401);
+	});
+
+	it("lets nobody but a writer send a result", async () => {
+		const count = () => stores.DB_ONE.prepare("SELECT count(*) AS n FROM results").first("n");
+		await stores.DB_ONE.exec("DELETE FROM results");
+		const send = async (password?: string) => {
+			const request = new Request(`https://cache.test/one/ac/${"a".repeat(64)}`, {
+				method: "PUT",
+				body: RESULT,
+				headers: {
+					"Content-Length": String(RESULT.length),
+					...(password && { Authorization: `Basic ${btoa(`ci:${password}`)}` }),
+				},
+			});
+			const ctx = createExecutionContext();
+			const { status } = await serve(request, env, ctx, identify);
+			await waitOnExecutionContext(ctx);
+			return status;
+		};
+		const main = await token();
+		expect(await send("ann")).toBe(403);
+		expect(await send(await token({ ref_path: "refs/heads/topic" }))).toBe(403);
+		expect(await send()).toBe(401);
+		config.ci_rules = [read];
+		expect(await send(main)).toBe(403);
+		expect(await count()).toBe(0);
+		// The result itself is fine.
+		config.ci_rules = [read, write];
+		expect(await send(main)).toBe(200);
+		expect(await count()).toBe(1);
 	});
 
 	const unsigned = () => new UnsecuredJWT(payload()).encode();
