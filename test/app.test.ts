@@ -158,6 +158,19 @@ describe("routes", () => {
 		expect(log.mock.lastCall?.[0]).toContain("BUCKET_MY_APP");
 	});
 
+	it.each([
+		["PROJECT_my_app", { readers: [] }, "must be named PROJECT_MY_APP"],
+		["PROJECT_MY_APP", '{"readers": []}', "PROJECT_MY_APP must be a JSON variable, not text"],
+		["PROJECT_MY_APP", "", "PROJECT_MY_APP must be a JSON variable, not text"],
+	])("turns /healthz red and says why in the log for %s = %j", async (variable, value, reason) => {
+		env = { ...env, [variable]: value, DB_MY_APP: stores.DB_TWO, BUCKET_MY_APP: stores.BUCKET_TWO };
+		await tick(env);
+		expect(errors).toHaveBeenCalledTimes(1);
+		expect(errors.mock.lastCall?.[0]).toContain(reason);
+		expect((await ship("/healthz")).status).toBe(503);
+		expect([...log.mock.calls, ...errors.mock.calls].at(-1)?.[0]).toContain(reason);
+	});
+
 	it("answers /healthz with the version, and red until every timer has run", async () => {
 		const bare = await exports.default.fetch("https://cache.test/healthz");
 		expect([bare.status, await bare.json()]).toEqual([

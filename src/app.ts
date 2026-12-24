@@ -33,8 +33,10 @@ const projects = (env: Env) =>
 
 /** The one place where a project's name becomes its stores. */
 function open(env: Env, name: string): { config: Config; project: Project } | null {
-	const config = env[PREFIX + suffix(name)] as Config | undefined;
-	if (!config) return null;
+	const variable = PREFIX + suffix(name);
+	const config = env[variable] as Config | undefined;
+	if (config === undefined) return null;
+	if (typeof config !== "object" || !config) throw new Error(`${variable} must be a JSON variable, not text`);
 	const db = env[`DB_${suffix(name)}`] as D1Database | undefined;
 	const bucket = env[`BUCKET_${suffix(name)}`] as R2Bucket | undefined;
 	const { max_bytes: maxBytes = 30e9, max_puts: maxPuts = 300_000, max_requests: maxRequests = 3_000_000 } = config;
@@ -43,6 +45,13 @@ function open(env: Env, name: string): { config: Config; project: Project } | nu
 		throw new Error(`project ${name}: max_bytes, max_puts and max_requests must be whole numbers`);
 	}
 	return { config, project: { db, bucket, maxBytes, maxPuts, maxRequests } };
+}
+
+/** For a name from `projects`: its variable is there, so if it does not open, it is not spelled as `open` wants it. */
+function openListed(env: Env, name: string): Project {
+	const opened = open(env, name);
+	if (!opened) throw new Error(`project ${name}: its variable must be named ${PREFIX}${suffix(name)}`);
+	return opened.project;
 }
 
 type Line = Record<string, unknown>;
@@ -124,12 +133,7 @@ async function route(request: Request, env: Env, identify: Identify, sampled: bo
 /** Red when a project's timer has not finished a run for 3 hours. Says nothing about which.
  * A project over its requests is no fault, so it is only counted. */
 async function health(env: Env): Promise<Answer> {
-	const all = await Promise.all(
-		projects(env).map(async (name) => {
-			const opened = open(env, name);
-			return opened ? condition(opened.project) : { age: 0, spent: 0 };
-		}),
-	);
+	const all = await Promise.all(projects(env).map(async (name) => condition(openListed(env, name))));
 	const age = Math.max(0, ...all.map((one) => one.age));
 	const status = age > RUN_OVERDUE ? 503 : 200;
 	const body = new TextEncoder().encode(
@@ -147,11 +151,10 @@ export async function tick(env: Env): Promise<void> {
 	for (const name of projects(env)) {
 		const start = Date.now();
 		try {
-			const opened = open(env, name);
-			if (!opened) continue;
-			const run = await maintain(opened.project);
+			const project = openListed(env, name);
+			const run = await maintain(project);
 			const line = { project: name, kind: "timer", ...run, ms: Date.now() - start };
-			if ((run.requests ?? 0) < opened.project.maxRequests) console.log(JSON.stringify(line));
+			if ((run.requests ?? 0) < project.maxRequests) console.log(JSON.stringify(line));
 			else console.error(JSON.stringify({ ...line, over_budget: true }));
 		} catch (error) {
 			console.error(JSON.stringify({ project: name, kind: "timer", error: String(error), ms: Date.now() - start }));
