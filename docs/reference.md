@@ -11,6 +11,9 @@ and log lines, with these differences:
 - A `config` line can have a `note` instead of an `error`: a folder that no project uses. `server` lines say why a
   connection could not be taken.
 - A full disk is a 507 `the disk is full`.
+- In front of a cloud, `"from":"cloud"` in a log line means that the status and the outcome are the cloud's. An upload
+  gets a 507 when the cloud gives no usable answer, and a 413 `the cloud takes no file this large` when Cloudflare
+  refuses it. [What a site does](local.md#in-front-of-a-cloud).
 
 ## Configuration
 
@@ -211,6 +214,8 @@ Other lines by their `kind`:
 | `config` | Why CI jobs are refused: a mistake in `ci_rules`, or no `HOST`. The program for your own network logs it at its start, with every other mistake in a project's settings |
 | `keys` | The public keys of gitlab.com could not be fetched |
 | `count` | Requests or rows could not be counted |
+| `fill` | Only at a site: why it could not get or keep what the cloud has. `hash` is the result, or the file of an upload |
+| `cloud` | Only at a site: an `error` when the cloud has stopped answering, and a `note` when it answers again |
 
 A line with `key` and no `kind` means that a file was missing from the bucket. Its entry is dropped,
 and `key` is its name in the bucket.

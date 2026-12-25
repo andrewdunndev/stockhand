@@ -94,6 +94,66 @@ Without a container, download `stockhand-linux-amd64` from the release, make it 
 `data` to a folder that its user may write to, and run `./stockhand-linux-amd64 serve <file>`. It needs nothing
 else on the machine.
 
+## In front of a cloud
+
+The program can also stand in your network in front of a [Worker](../README.md): a site. Results and files then cross
+your line to Cloudflare once, and later builds get them from the site. Several sites can share one Worker.
+
+- A site serves a result only when it holds all files of it. What it lacks it gets from the cloud, and it asks about
+  each result again once a day.
+- Uploads go to the cloud first, at the pace of your line, and the site keeps a copy. The job gets the cloud's answer.
+- When the cloud is slow, blocked or gone, builds stay green. The site serves what the cloud confirmed in the last 7
+  days, refuses uploads with a 507, and tries the cloud again once a minute. `/healthz` stays green.
+- When something was removed from the cloud, or the cloud was emptied, the site hears of it within 5 minutes of use.
+
+To set one up, first [install the Worker](../README.md#install). Then follow the steps above, with these differences:
+
+1. Give the site a name of its own, for example `cache.internal.example.com`, and use that name in your proxy. The
+   site must reach the cloud under the cloud's name, so do not let your DNS point that one at the site.
+2. In `config.json`, `host` is the name of the cloud, and `upstream` makes it a site:
+
+   ```json
+   {
+     "host": "cache.example.com",
+     "upstream": { "door_file": "/run/secrets/stockhand-door" },
+     "projects": { "my-app": { } }
+   }
+   ```
+
+   `door_file` holds the value of the `x-door` header, if you have
+   [a rule in front of the Worker](operations.md#keep-strangers-off-the-bill). Without such a rule, write
+   `"upstream": {}`.
+3. Take `readers`, `ci_rules`, `farm` and `removed` of each project from the Worker's settings, and change them in both
+   places from then on. Give `max_bytes` at least the Worker's number, or the site is full before the cloud is. Leave
+   out `max_requests`, `max_rows` and `max_puts`: they would hold here as well.
+4. Store the door value as a secret. This waits for the value, then Enter and Ctrl-D:
+
+   ```sh
+   sudo podman secret create stockhand-door -
+   ```
+
+   Then add this line under `[Container]` in `stockhand.container`:
+
+   ```ini
+   Secret=stockhand-door,uid=65532,mode=0400
+   ```
+
+5. In `.bazelrc`, `--remote_cache` names the site: `https://cache.internal.example.com/my-app`. So does the
+   `machine` in `netrc`. The `aud` of the CI token keeps the cloud's name. Bazel no longer needs the `x-door` header:
+   the site sends its own.
+
+What else to know:
+
+- The site has no login of its own. It asks the cloud with the login of the job or person that asks it, so each
+  request counts there for them. The first builds at an empty site send about as many requests as without a site.
+- A person that you remove only from the Worker can still read what the site holds and has confirmed that day.
+- A lookup waits for the cloud for up to 8 seconds, so keep `--remote_timeout=10s`, and let your proxy wait that long.
+  If the files take longer, the action is built, and the next build finds them.
+- An upload that the cloud does not take any further for 30 seconds ends with a 507. At most 64 uploads run at once,
+  and others wait up to 30 seconds for their turn.
+- The site reaches the cloud directly, over HTTPS and never through `HTTPS_PROXY`. The cloud's certificate must come
+  from a public authority.
+
 ## Settings
 
 The program reads its file once, so restart it after a change. What it cannot start with, it says on stderr, and it
@@ -106,11 +166,12 @@ log names the mistake.
 | `listen` | `0.0.0.0:8080` | Where it answers |
 | `metrics` | off | Where it tells its [metrics](#watch-it) |
 | `data` | `/data` | The folder for everything it stores. Only one program can use it at a time |
+| `upstream` | off | Makes it [a site in front of a cloud](#in-front-of-a-cloud), at `https://<host>`. Its only key is `door_file`, a file with the value of the `x-door` header: at most 200 ASCII characters without spaces |
 | `projects` | none | By name, each with its [project settings](reference.md#project-settings). At least one |
 
 The list of projects has no stores to name: each project gets a folder in `data`.
 
-The program gets GitLab's keys through a proxy if `HTTPS_PROXY` is set, and minds `NO_PROXY`. `ALL_PROXY` comes
+The program gets GitLab's keys, and nothing else, through a proxy if `HTTPS_PROXY` is set, and minds `NO_PROXY`. `ALL_PROXY` comes
 first if both are set. It trusts the public certificate authorities that are built into it, and no others, so a proxy
 that opens TLS does not work.
 
@@ -142,6 +203,8 @@ that opens TLS does not work.
 | `stockhand_bytes` | `project`, `store`: `blobs` or `db` |
 | `stockhand_max_bytes` | `project` |
 | `stockhand_answers_total` | `kind`, `method`, `status`, and `project` if the login was valid. `other` stands for any other path or method |
+| `stockhand_cloud_requests_total` | Only at a site: what it sent to the cloud, by `project`, `kind`, `method` and `status`. `none` stands for no usable answer. An upload that its client broke off is not counted |
+| `stockhand_cloud_away` | Only at a site: 1 while the cloud does not answer, else 0 |
 
 ## Upgrade
 

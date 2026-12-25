@@ -3,6 +3,9 @@
 ## Unreleased
 
 - A 200 to an upload has `X-Stockhand-Outcome`: `stored`, or `known` if it was there already.
+- The program for your own network can stand in front of the Worker, with the new setting `upstream`. It serves what it
+  holds, gets the rest from the cloud, and passes uploads on. [How to set it up](docs/local.md#in-front-of-a-cloud).
+- That program reads up to 2 GB of an upload that it refuses, so that Bazel sees the reason. Until now it was 100 MB.
 
 ## 0.3.0
 

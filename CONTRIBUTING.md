@@ -41,9 +41,10 @@ The tests ask a running program over HTTP, so that one suite can test any implem
 - `STATE`, a folder for its stores, which is empty at first and outlives a restart,
 - `KEYS_URL`, where it gets GitLab's keys instead of from gitlab.com.
 
-`test/cloud.test.ts` and `test/site.test.ts` also give the Rust program `CLOUD_URL` and `DOOR_FILE`. Then it is a site in front of that
-cloud: it makes its tables itself, its lookups ask the cloud, and `POST /test/cloud` sends one request there. The cloud is the Worker behind a
-proxy that can fail, from `test/cloud.ts`. No setting of the shipped program does this yet.
+`test/cloud.test.ts` and `test/site.test.ts` also give the Rust program `CLOUD_URL` and `DOOR_FILE`. Then it is a site
+in front of that cloud, and makes its tables itself. The cloud is the Worker behind a proxy that can fail, from
+`test/cloud.ts`. The shipped program finds its cloud only by the setting `host`, so `test/local.test.ts` gives
+`CLOUD_URL` to `stockhand-test serve <file>`, which is the same program in everything else.
 
 It must stay in the foreground, write its log to stdout or stderr, and have the projects `one`, `two`,
 `my-app`, `usage` and `old`, each with stores of its own. The suite makes the tables. Beside the paths of the
