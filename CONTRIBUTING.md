@@ -6,7 +6,8 @@ Issues and merge requests: https://gitlab.com/dunn.dev/stockhand
 
 ## Development environment
 
-`mise install` provides Node at the pinned version.
+`mise install` provides Node at the pinned version. For the Rust program you need rustup, which gets the toolchain
+of `rust-toolchain.toml`, and a C compiler.
 
 ```
 npm ci --ignore-scripts
@@ -17,7 +18,18 @@ npm test            # the suite and the race, then the breaker's tests and the p
 
 The breaker's tests need bash 5, curl and jq. CI also runs `shellcheck -x breaker/stockhand-breaker`.
 
-Run `npm run check` (all three) before opening a merge request.
+Run `npm run check` (all three) before opening a merge request, and for Rust:
+
+```
+cargo fmt --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test -p stockhand-test   # the scripted cases
+cargo run -p stockhand-test --bin race --features small -- 40 1000   # the race: seeds and steps
+node test/probe.ts rust        # breaks one rule of the Rust core at a time
+```
+
+`crates/stockhand-core` has the rules of `src/`, file by file and with the same SQL, which `test/sql.test.ts`
+compares: change both. `crates/stockhand-local` is the program that ships, and `crates/stockhand-test` never ships.
 
 ### The suite
 
@@ -35,9 +47,20 @@ cache it answers `POST /test`, with which a test changes settings, stores, clock
 `Told` in `test/worker.ts` describe it. A program that is shipped must not have that path.
 `WITHOUT=d1-bill` says that a row written counts as one, and not as D1 bills it.
 
+The Rust program, without the file about the shipped Worker:
+
+```
+cargo build --workspace
+TARGET=$PWD/target/debug/stockhand-test WITHOUT=d1-bill LOCAL=$PWD/target/debug/stockhand \
+  npx vitest run --project http $(ls test/*.test.ts | grep -v worker)
+```
+
+`LOCAL` is the program that ships. `test/local.test.ts` asks it about its settings, start, end, timer and metrics,
+and is skipped without it.
+
 Two files run inside the Workers runtime instead, since they decide the order of the calls to the stores:
-the race test and `test/scripted.test.ts`. Rust has the same scripted cases in
-`crates/stockhand-test/tests/scripted.rs`; `cargo test -p stockhand-test` runs them. `test/worker.test.ts`
+the race test and `test/scripted.test.ts`. Rust has both in `crates/stockhand-test`: `src/bin/race.rs` and
+`tests/scripted.rs`. `test/worker.test.ts`
 is about the shipped Worker's own settings.
 
 CI runs the race for longer. These are its numbers on a merge request; on main it uses `RACE_SEEDS=500`:
@@ -51,6 +74,8 @@ RACE_SEEDS=100 RACE_STEPS=2000 npm test
 A probe in `test/mutations.ts` breaks the rule, and a test must notice. The race test runs those that need
 many requests at once. `node test/probe.ts` runs the others: it changes a copy of the source and runs the
 suite there, the scripted cases for those named in `scripted`, or `test/breaker.ts` for those of the breaker.
+`node test/probe.ts rust` does the same to the Rust core, the race's mutations included. An edit that does not find
+its text there needs another in `rustEdits`.
 
 ### Kills
 

@@ -2,6 +2,16 @@
 
 How to install and use stockhand is in the [README](../README.md).
 
+This is written for the Worker. The [program for your own network](local.md) has the same project settings, answers
+and log lines, with these differences:
+
+- Its settings stand in one file, and D1 and R2 are SQLite and files. The names stay: `from` is `d1` or `r2`, and
+  `r2_bytes` counts the files on disk.
+- `max_puts`, `max_requests` and `max_rows` hold only if they are set. A row counts once, not as D1 bills it.
+- A `config` line can have a `note` instead of an `error`: a folder that no project uses. `server` lines say why a
+  connection could not be taken.
+- A full disk is a 507 `the disk is full`.
+
 ## Configuration
 
 Everything stands in `wrangler.jsonc`. Set the variables there and not in the Cloudflare dashboard.
@@ -197,7 +207,7 @@ Other lines by their `kind`:
 | `kind` | Meaning |
 | --- | --- |
 | `timer` | An hourly run for one project, see below |
-| `config` | Why CI jobs are refused: a mistake in `ci_rules`, or no `HOST` |
+| `config` | Why CI jobs are refused: a mistake in `ci_rules`, or no `HOST`. The program for your own network logs it at its start, with every other mistake in a project's settings |
 | `keys` | The public keys of gitlab.com could not be fetched |
 | `count` | Requests or rows could not be counted |
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The same cache as one program for your own network, with SQLite and files instead of Cloudflare: a static binary
+  and a container image for Linux on x86-64. [How to run it](docs/local.md).
 - `breaker/`: a timer on a Linux host that blocks the cache for everyone when too many requests reach the
   Worker, until a person opens it. [How to set it up](docs/operations.md#stop-a-flood-without-a-person).
 
