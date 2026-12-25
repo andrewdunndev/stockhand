@@ -1,0 +1,299 @@
+//! A site in front of a cloud: how its lookups wait for each other, and for how long.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use stockhand_core::cache::{Answer, Visit};
+use stockhand_core::lookup::{Behind, Digest, Fetch, Found, Lookup, Lookups, Next, Outcome, Ready};
+use stockhand_core::{Outside, Result, lock};
+use tokio::sync::watch::{Receiver, channel};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
+
+use crate::cloud::Http;
+use crate::database::Shared;
+use crate::files::{Body, Files};
+
+/// How long a lookup waits for the cloud. Bazel gives up after the 10 s of `--remote_timeout`.
+const LOOKUP: Duration = Duration::from_secs(8);
+/// And then for its own store.
+const LAST: Duration = Duration::from_secs(1);
+/// So many questions at once, and so many files.
+const QUESTIONS: usize = 64;
+const FILES: usize = 32;
+/// So many fills at once have trees in memory, each at most 16 MiB at a time.
+const TREES: usize = 4;
+/// A lookup asks again if the epoch has changed under its question, or if it had joined one that was refused.
+const TRIES: usize = 3;
+
+pub struct Front(Arc<Inner>);
+
+struct Inner {
+    lookups: Lookups<Http>,
+    /// By project and hash.
+    questions: Joins,
+    files: Joins,
+    /// By project, the last question that was to hear the epoch. It tells `true` if there was no usable answer, and
+    /// ends when it has heard.
+    hearings: Mutex<HashMap<String, Receiver<bool>>>,
+    asking: Arc<Semaphore>,
+    fetching: Arc<Semaphore>,
+    opening: Arc<Semaphore>,
+}
+
+/// What a lookup waits for.
+enum Wait {
+    Epoch(Receiver<bool>),
+    Question(Joined),
+}
+
+impl Front {
+    pub fn new(cloud: Http) -> Self {
+        let places = |count| Arc::new(Semaphore::new(count));
+        Front(Arc::new(Inner {
+            lookups: Lookups::new(cloud),
+            questions: Joins::default(),
+            files: Joins::default(),
+            hearings: Mutex::default(),
+            asking: places(QUESTIONS),
+            fetching: places(FILES),
+            opening: places(TREES),
+        }))
+    }
+
+    pub fn lookups(&self) -> &Lookups<Http> {
+        &self.0.lookups
+    }
+
+    /// Makes the store right about a result. Says in `asked` whether it had to wait for the cloud, and whether that
+    /// has answered.
+    async fn ready<O: Outside + Clone + Send + Sync + 'static>(
+        &self,
+        visit: &mut Visit<'_, Shared, Files, O>,
+        hash: &str,
+        login: &str,
+        asked: &mut Option<bool>,
+    ) -> Result<Ready> {
+        let (mut since, mut own) = (None, 0);
+        loop {
+            let look = self.0.lookups.look(visit, hash, since).await?;
+            since.get_or_insert(look.day);
+            let heard = match look.next {
+                Next::Answer(ready) => return Ok(ready),
+                Next::Ask { .. } if own == TRIES => return Ok(Ready::Unsure),
+                Next::Ask { heard } => heard,
+            };
+            asked.get_or_insert(false);
+            let lookup = Lookup::new(visit, hash, login);
+            let joined = match self.0.wait(lookup, &visit.project.name, hash, heard) {
+                Wait::Epoch(mut heard) => {
+                    // An error is its end.
+                    let _ = heard.changed().await;
+                    if *heard.borrow() {
+                        return Ok(Ready::Unsure);
+                    }
+                    continue;
+                }
+                Wait::Question(joined) => joined,
+            };
+            let mine = joined.mine;
+            own += usize::from(mine);
+            match joined.end().await {
+                Outcome::Settled => *asked = Some(true),
+                Outcome::Unsure => return Ok(Ready::Unsure),
+                Outcome::Refused(words) if mine => return Ok(words.map_or(Ready::Unsure, Ready::Stranger)),
+                // It was another's login that was refused.
+                Outcome::Refused(_) => {}
+            }
+        }
+    }
+}
+
+impl<O: Outside + Clone + Send + Sync + 'static> Behind<Shared, Files, O> for Front {
+    async fn lookup(&self, visit: &mut Visit<'_, Shared, Files, O>, hash: &str, login: &str) -> Result<Answer<Body>> {
+        let end = Instant::now() + LOOKUP;
+        let mut asked = None;
+        let ready = timeout_at(end, self.ready(visit, hash, login, &mut asked)).await;
+        let cloud = &self.0.lookups.cloud;
+        let ready = match ready {
+            Ok(ready) => {
+                if asked == Some(true) {
+                    cloud.looked_up(true, visit.out);
+                }
+                ready?
+            }
+            Err(_) => {
+                if asked.is_some() {
+                    cloud.looked_up(false, visit.out);
+                }
+                Ready::Unsure
+            }
+        };
+        let answer = timeout_at(end + LAST, self.0.lookups.finish(visit, hash, ready)).await;
+        answer.unwrap_or_else(|_| Ok(Answer::new(404, "the cache was too slow to look")))
+    }
+
+    fn stored(&self, project: &str, hash: &str) {
+        self.0.lookups.stored(project, hash);
+    }
+}
+
+impl Inner {
+    /// Joins what is under way, or begins it. Nothing here waits, so no two begin the same.
+    fn wait<O: Outside + Send + Sync + 'static>(
+        self: &Arc<Self>,
+        lookup: Lookup<Shared, Files, O>,
+        project: &str,
+        hash: &str,
+        heard: bool,
+    ) -> Wait {
+        let mut hearing = None;
+        if !heard {
+            let mut hearings = lock(&self.hearings);
+            if let Some(last) = hearings.get(project)
+                && last.has_changed().is_ok_and(|changed| !changed)
+            {
+                return Wait::Epoch(last.clone());
+            }
+            let (tell, hear) = channel(false);
+            hearings.insert(project.into(), hear);
+            hearing = Some(tell);
+        }
+        let inner = Arc::clone(self);
+        let question = async move {
+            let place = inner.asking.acquire().await;
+            let tell = |usable| {
+                if let Some(tell) = hearing
+                    && !usable
+                {
+                    tell.send_replace(true);
+                }
+            };
+            let found = inner.lookups.question(&lookup, tell).await;
+            // A long fill must not keep others from asking.
+            drop(place);
+            match found {
+                Found::Done(outcome) => outcome,
+                Found::New(new) => {
+                    let lookup = Arc::new(lookup);
+                    let files = Fetching {
+                        inner: Arc::clone(&inner),
+                        lookup: Arc::clone(&lookup),
+                        project: lookup.visit().project.name.clone(),
+                    };
+                    inner.lookups.fill(&lookup, new, &files).await
+                }
+            }
+        };
+        Wait::Question(self.questions.join(format!("{project}/{hash}"), question))
+    }
+}
+
+/// Fetches the files of one result, with the login of its lookup.
+struct Fetching<O> {
+    inner: Arc<Inner>,
+    lookup: Arc<Lookup<Shared, Files, O>>,
+    project: String,
+}
+
+impl<O: Outside + Send + Sync + 'static> Fetch for Fetching<O> {
+    async fn all(&self, files: Vec<Digest>) -> Outcome {
+        let mut files = files.into_iter();
+        // Those that wait for a file end with this set, but the file goes on.
+        let mut waiting = JoinSet::new();
+        loop {
+            while waiting.len() < FILES
+                && let Some(file) = files.next()
+            {
+                let (inner, lookup) = (Arc::clone(&self.inner), Arc::clone(&self.lookup));
+                waiting.spawn(inner.file(lookup, format!("{}/{}", self.project, file.hash), file));
+            }
+            match waiting.join_next().await {
+                None => return Outcome::Settled,
+                Some(Ok(Outcome::Settled)) => {}
+                Some(Ok(outcome)) => return outcome,
+                Some(Err(_)) => return Outcome::Unsure,
+            }
+        }
+    }
+
+    type Room = Option<OwnedSemaphorePermit>;
+    async fn room(&self) -> Self::Room {
+        Arc::clone(&self.inner.opening).acquire_owned().await.ok()
+    }
+}
+
+impl Inner {
+    /// Gets a file, or waits for whoever gets it already.
+    async fn file<O: Outside + Send + Sync + 'static>(
+        self: Arc<Self>,
+        lookup: Arc<Lookup<Shared, Files, O>>,
+        key: String,
+        file: Digest,
+    ) -> Outcome {
+        loop {
+            let (inner, lookup, file) = (Arc::clone(&self), Arc::clone(&lookup), file.clone());
+            let joined = self.files.join(key.clone(), async move {
+                let _place = inner.fetching.acquire().await;
+                inner.lookups.fetch(&lookup, &file).await
+            });
+            let mine = joined.mine;
+            match joined.end().await {
+                // It was another's login that was refused.
+                Outcome::Refused(_) if !mine => {}
+                outcome => return outcome,
+            }
+        }
+    }
+}
+
+/// Work that is done once for all who want it at the same time, by its name.
+#[derive(Default)]
+struct Joins(Arc<Mutex<HashMap<String, Receiver<Option<Outcome>>>>>);
+
+struct Joined {
+    /// Whether the work began for this one.
+    mine: bool,
+    end: Receiver<Option<Outcome>>,
+}
+
+impl Joins {
+    /// The work runs in a task that belongs to nobody, so it goes on when all who wait have left.
+    fn join(&self, name: String, work: impl Future<Output = Outcome> + Send + 'static) -> Joined {
+        let mut all = lock(&self.0);
+        if let Some(end) = all.get(&name) {
+            let end = end.clone();
+            return Joined { mine: false, end };
+        }
+        let (tell, end) = channel(None);
+        all.insert(name.clone(), end.clone());
+        let entry = Entry(Arc::clone(&self.0), name);
+        tokio::spawn(async move {
+            let outcome = {
+                let _entry = entry;
+                work.await
+            };
+            // Whoever comes now begins anew, and sees what the store says.
+            tell.send_replace(Some(outcome));
+        });
+        Joined { mine: true, end }
+    }
+}
+
+/// Removes the name also after a panic, and when the task is dropped.
+struct Entry(Arc<Mutex<HashMap<String, Receiver<Option<Outcome>>>>>, String);
+impl Drop for Entry {
+    fn drop(&mut self) {
+        lock(&self.0).remove(&self.1);
+    }
+}
+
+impl Joined {
+    async fn end(mut self) -> Outcome {
+        let end = self.end.wait_for(Option::is_some).await;
+        // Without an end the work has failed.
+        end.ok().and_then(|end| end.clone()).unwrap_or(Outcome::Unsure)
+    }
+}

@@ -41,8 +41,8 @@ The tests ask a running program over HTTP, so that one suite can test any implem
 - `STATE`, a folder for its stores, which is empty at first and outlives a restart,
 - `KEYS_URL`, where it gets GitLab's keys instead of from gitlab.com.
 
-`test/cloud.test.ts` also gives the Rust program `CLOUD_URL` and `DOOR_FILE`. Then it is a site in front of that
-cloud: it makes its tables itself, and `POST /test/cloud` sends one request there. The cloud is the Worker behind a
+`test/cloud.test.ts` and `test/site.test.ts` also give the Rust program `CLOUD_URL` and `DOOR_FILE`. Then it is a site in front of that
+cloud: it makes its tables itself, its lookups ask the cloud, and `POST /test/cloud` sends one request there. The cloud is the Worker behind a
 proxy that can fail, from `test/cloud.ts`. No setting of the shipped program does this yet.
 
 It must stay in the foreground, write its log to stdout or stderr, and have the projects `one`, `two`,
@@ -64,8 +64,8 @@ and is skipped without it.
 
 Two files run inside the Workers runtime instead, since they decide the order of the calls to the stores:
 the race test and `test/scripted.test.ts`. Rust has both in `crates/stockhand-test`: `src/bin/race.rs` and
-`tests/scripted.rs`. `test/worker.test.ts`
-is about the shipped Worker's own settings.
+`tests/scripted.rs`. `tests/lookup.rs` does the same for the lookups of a site. `test/worker.test.ts` is about the
+shipped Worker's own settings.
 
 CI runs the race for longer. These are its numbers on a merge request; on main it uses `RACE_SEEDS=500`:
 
@@ -79,8 +79,9 @@ A probe in `test/mutations.ts` breaks the rule, and a test must notice. The race
 many requests at once. `node test/probe.ts` runs the others: it changes a copy of the source and runs the
 suite there, the scripted cases for those named in `scripted`, or `test/breaker.ts` for those of the breaker.
 `node test/probe.ts rust` does the same to the Rust program, the race's mutations included. An edit that does not find
-its text there needs another in `rustEdits`. What only a site has is in `siteProbes`, and
-`node test/probe.ts rust site` runs those alone.
+its text there needs another in `rustEdits`. What only a site has is in `siteProbes`
+and `lookupProbes`, and `node test/probe.ts rust site` or `rust lookup` runs those alone.
+One more word runs only those with it in their names.
 
 ### Kills
 

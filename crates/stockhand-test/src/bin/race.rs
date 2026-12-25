@@ -566,7 +566,7 @@ impl Actor {
         };
         flags.over.set(false);
         let mut body = body.unwrap_or_default().to_vec();
-        let served = serve(&site, head, &mut body, &As(who), self).await;
+        let served = serve(&site, &(), head, &mut body, &As(who), self).await;
         let writer = served.headers.iter().find(|(name, _)| *name == "X-Stockhand-Writer");
         if writer.is_some_and(|(_, writer)| removed.contains(&writer.as_str())) {
             world.fail("a result of a removed member was served or kept");

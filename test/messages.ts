@@ -20,9 +20,18 @@ export function join(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
 	return out;
 }
 
-const digest = (hash: string) => field(1, text(hash));
+/** A file by its hash, or with its size too, which only a site looks at. */
+export type Named = string | { hash: string; size: number };
 
-export const actionResult = (files: string[], trees: string[] = [], note = "") =>
+function digest(file: Named) {
+	if (typeof file === "string") return field(1, text(file));
+	const size = [2 * 8];
+	let rest = BigInt.asUintN(64, BigInt(file.size));
+	for (; rest > 127n; rest /= 128n) size.push(Number(rest % 128n) + 128);
+	return join(field(1, text(file.hash)), new Uint8Array([...size, Number(rest)]));
+}
+
+export const actionResult = (files: Named[], trees: Named[] = [], note = "") =>
 	join(
 		...files.map((hash) => field(2, field(1, text("out")), field(2, digest(hash)))),
 		...trees.map((hash) => field(3, field(1, text("dir")), field(3, digest(hash)))),
@@ -30,7 +39,7 @@ export const actionResult = (files: string[], trees: string[] = [], note = "") =
 	);
 
 /** A Tree whose root and one child hold the files. `name` is the first file's, to make a tree as large as needed. */
-export function tree(files: string[], name = "file"): Uint8Array<ArrayBuffer> {
+export function tree(files: Named[], name = "file"): Uint8Array<ArrayBuffer> {
 	const nodes = files.map((hash, i) => field(1, field(1, text(i ? "file" : name)), field(2, digest(hash))));
 	return join(field(1, ...nodes.slice(0, 1)), field(2, ...nodes.slice(1)));
 }

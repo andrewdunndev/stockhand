@@ -28,6 +28,19 @@ pub fn action_result(files: &[String], trees: &[String], note: &str) -> Vec<u8> 
     out
 }
 
+/// An ActionResult with one file, and its size.
+pub fn sized_result(hash: &str, size: usize) -> Vec<u8> {
+    let mut digest = field(1, &[hash.as_bytes()]);
+    digest.push(2 * 8);
+    let mut rest = size;
+    while rest > 127 {
+        digest.push((rest % 128) as u8 + 128);
+        rest /= 128;
+    }
+    digest.push(rest as u8);
+    field(2, &[&field(1, &[b"out"]), &field(2, &[&digest])])
+}
+
 /// A Tree whose root and one child hold the files. `name` is the first file's, to make a tree as large as needed.
 pub fn tree(files: &[String], name: &str) -> Vec<u8> {
     let node = |(i, hash): (usize, &String)| field(1, &[&named(if i == 0 { name } else { "file" }, 2, hash)]);

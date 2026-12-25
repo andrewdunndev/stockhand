@@ -2,7 +2,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use stockhand_core::upstream::{Ask, Cloud, Meaning, Reply, Said, Upstream, meaning};
+use stockhand_core::upstream::{Ask, Cloud, Flaw, Meaning, Reply, Said, Upstream, meaning};
 use stockhand_core::{Error, Outside, Result};
 use stockhand_local::cloud::Door;
 
@@ -88,6 +88,9 @@ impl Upstream for Always {
             0 => Err(Error("gone".into())),
             status => Ok(reply(status, true)),
         }
+    }
+    fn bounded(&self, _body: (), _least: u64, _most: u64) -> ((), Flaw) {
+        unreachable!("no body is read")
     }
 }
 

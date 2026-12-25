@@ -3,6 +3,7 @@
 pub mod cloud;
 pub mod database;
 pub mod files;
+pub mod front;
 pub mod metrics;
 pub mod outside;
 pub mod program;

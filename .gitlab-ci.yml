@@ -209,7 +209,7 @@ rust-test:
   extends: [.node, .rust-rules]
   stage: test
   needs: [rust-build]
-  timeout: 15 minutes
+  timeout: 25 minutes
   variables:
     TARGET: $CI_PROJECT_DIR/dist/stockhand-test
     LOCAL: $CI_PROJECT_DIR/dist/stockhand
@@ -224,7 +224,7 @@ rust-probes:
   stage: test
   needs: []
   image: registry.gitlab.com/dunn.dev/pipeline/ci-rust:5
-  timeout: 40 minutes
+  timeout: 60 minutes
   variables:
     CARGO_HOME: $CI_PROJECT_DIR/.cargo
     npm_config_cache: $CI_PROJECT_DIR/.npm

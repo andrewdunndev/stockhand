@@ -198,6 +198,8 @@ export async function start(target = TARGET, env: Record<string, string> = {}) {
 	let read = 0;
 	const cache = {
 		gitlab,
+		/** Where its stores are. */
+		state,
 		ask,
 		/** The settings as they were asked for last. */
 		plan: () => plan,

@@ -49,11 +49,11 @@ describe.skipIf(!process.env.TARGET)("a site and its cloud", () => {
 	it("makes its tables by itself, and D1 has none of them", async () => {
 		const columns = `SELECT name FROM pragma_table_info('results') WHERE name IN ('asked', 'epoch')`;
 		expect((await site.ask({ sql: [columns] })).rows).toHaveLength(2);
-		expect((await site.ask({ sql: ["SELECT * FROM cloud"] })).rows).toEqual([{ epoch: "" }]);
+		expect((await site.ask({ sql: ["SELECT * FROM cloud"] })).rows).toEqual([{ epoch: "", changes: 0 }]);
 		expect((await cloud.worker.ask({ sql: [columns] })).rows).toEqual([]);
 	});
 
-	it("sends login and door, and nothing else of the client's", async () => {
+	it("sends an upload with login and door, and a lookup without a length", async () => {
 		expect(await upload("a file")).toMatchObject({ said: "Good", outcome: "stored" });
 		expect(await look({ kind: "cas", hash: sha256("a file") })).toMatchObject({ said: "Good", body: "a file" });
 		expect(await said(look())).toBe("Missing");
@@ -192,6 +192,8 @@ describe.skipIf(!process.env.TARGET)("a site and its cloud", () => {
 		};
 		const head = await timed({ stall: "head" });
 		const piece = await timed({ stall: "body" });
+		const words = { status: 507, headers: EPOCH, body: "a long text" };
+		const refusal = await timed({ answer: words, trickle: 4000 });
 		// The bytes of an upload may still be on their way.
 		const slow = await timed({ wait: 6000 }, () => upload("slow"));
 		const about = (seconds: number) =>
@@ -199,6 +201,7 @@ describe.skipIf(!process.env.TARGET)("a site and its cloud", () => {
 		expect(await head.ended).toEqual(["bad", "it did not answer in time", about(5)]);
 		expect(await slow.ended).toEqual(["Good", "", about(6)]);
 		expect(await piece.ended).toEqual(["Good", "broken: timed out", about(10)]);
+		expect(await refusal.ended).toEqual(["bad", "its answer 507 broke off: timed out", about(10)]);
 
 		const now = async (fault: Fault) => (await (await timed(fault)).ended)[1];
 		expect(await now({ close: "body" })).toMatch(/^broken: /);

@@ -3,11 +3,12 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value as Json, json};
 
 use crate::cache::{
-    Answer, Body, Counts, MAX_RESULT, Project, SAMPLE, Visit, condition, count, epoch, get_file, get_result, is_spent,
-    long_result, maintain, put_file, put_result, wants_room,
+    Answer, Body, Counts, MAX_RESULT, Project, SAMPLE, Visit, condition, count, epoch, get_file, is_spent, long_result,
+    maintain, put_file, put_result, wants_room,
 };
 use crate::config::{self, Config};
 use crate::identity::{Access, Gitlab, Identify};
+use crate::lookup::Behind;
 use crate::result::is_hash;
 use crate::usage::{self, Figures};
 use crate::{Blobs, Db, Error, Outside, Result};
@@ -108,19 +109,20 @@ fn is_sampled(out: &impl Outside) -> bool {
 
 /// Answers a request, and may leave its body unread. The caller must not stop it when the client hangs up: an upload
 /// would end between its object and its row.
-pub async fn serve<D: Db, B: Blobs>(
+pub async fn serve<D: Db, B: Blobs, O: Outside>(
     site: &Site<D, B>,
+    cloud: &impl Behind<D, B, O>,
     head: Head<'_>,
     body: &mut B::Body,
     who: &impl Identify,
-    out: &impl Outside,
+    out: &O,
 ) -> Served<B::Body> {
     let start = out.now();
     let sampled = is_sampled(out);
     let mut line = Line::new();
     line.insert("method".into(), head.method.into());
     let mut headers = vec![("Cache-Control", "private, no-store".to_string())];
-    let routed = route(site, &head, body, who, out, sampled, &mut line, &mut headers).await;
+    let routed = route(site, cloud, &head, body, who, out, sampled, &mut line, &mut headers).await;
     let answer = routed.unwrap_or_else(|Error(error)| {
         line.insert("error".into(), error.into());
         Answer::new(
@@ -217,6 +219,7 @@ fn parse(path: &str) -> Option<(&str, &str, Option<&str>)> {
 #[expect(clippy::too_many_arguments, reason = "the parts of one request")]
 async fn route<D: Db, B: Blobs, O: Outside>(
     site: &Site<D, B>,
+    cloud: &impl Behind<D, B, O>,
     head: &Head<'_>,
     body: &mut B::Body,
     who: &impl Identify,
@@ -273,9 +276,15 @@ async fn route<D: Db, B: Blobs, O: Outside>(
     let answer = match hash {
         None => usage::usage(&visit).await,
         Some(hash) if get && kind == "cas" => get_file(&mut visit, hash).await,
-        Some(hash) if get => get_result(&mut visit, hash).await,
+        Some(hash) if get => cloud.lookup(&mut visit, hash, head.login.unwrap_or_default()).await,
         Some(_) if identity.access != Access::Write => Ok(Answer::new(403, "this token may only read")),
-        Some(hash) => upload(head, body, &mut visit, kind, hash, line).await,
+        Some(hash) => {
+            let answer = upload(head, body, &mut visit, kind, hash, line).await;
+            if kind == "ac" && answer.as_ref().is_ok_and(|answer| answer.status == 200) {
+                cloud.stored(name, hash);
+            }
+            answer
+        }
     };
     // Only for a valid identity, or a stranger could use up the project's month.
     if sampled {

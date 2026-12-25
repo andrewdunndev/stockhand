@@ -402,7 +402,113 @@ export const siteProbes: Record<string, Edit[]> = {
 	],
 	"the head of an answer has no time limit": [["if left.is_zero() {", "if false {"]],
 	"an upload has no more time than a lookup": [["(Instant::now(), UPLOAD)", "(Instant::now(), HEAD)"]],
+	"the text of a refusal has no time limit": [["timeout(PIECE, some.read", "timeout(100 * PIECE, some.read"]],
 	"the next piece of an answer has no time limit": [["patient(body, PIECE)", "patient(body, Duration::MAX)"]],
+};
+
+/** And the rules of a site's lookups, with tests of their own too. */
+export const lookupProbes: Record<string, Edit[]> = {
+	"it does not matter when a result was confirmed": [["(since..=day).contains(&asked)", "asked != 0"]],
+	"a confirmation counts for the day of the answer": [
+		["day: seen.day,", "day: self.look(&mut p, hash, None).await?.day,"],
+	],
+	"midnight takes away what was just confirmed": [["let since = since.unwrap_or(day);", "let since = day;"]],
+	"it does not matter under which epoch a result was confirmed": [
+		["iif(results.epoch = cloud.epoch, asked, 0)", "ifnull(asked, 0)"],
+		["results.epoch = cloud.epoch\n", "1\n"],
+	],
+	"an epoch is good for ever": [["within(heard.map(|(_, at)| at), now, HEARD)", "heard.is_some()"]],
+	"good results do not wait for the epoch": [["(good && heard)", "good"]],
+	"all ask for the epoch at once": [["last.has_changed().is_ok_and(|changed| !changed)", "false"]],
+	"who waits for the epoch takes over a refusal": [
+		["if *heard.borrow() {", "if *heard.borrow() || heard.has_changed().is_err() {"],
+	],
+	"an old answer brings the old epoch back": [["WHERE changes = ?2 AND epoch <> ?1", "WHERE ?2 = ?2 AND epoch <> ?1"]],
+	"an old answer counts": [["if !current {", "if false {"]],
+	"an epoch that came back makes an old answer count": [["AND changes <= ?2 + 1 AS counts", "AND ?2 = ?2 AS counts"]],
+	"an epoch that came back makes the result of a long fill good": [
+		["iif(changes <= ?7 + 1, ?4, '')", "iif(?7 = ?7, ?4, '')"],
+	],
+	"a 404 leaves the result": [['DELETE FROM results WHERE hash = ?1")', 'DELETE FROM results WHERE hash = ?1 AND 0")']],
+	"a changed result stays": [
+		["DELETE FROM results WHERE hash = ?1 AND body <> ?2", "DELETE FROM results WHERE hash = ?1 AND body <> ?2 AND 0"],
+	],
+	"the writer is not taken over": [[".bind(self.writer.as_str())", '.bind("")']],
+	"who confirmed it is not taken over": [[".bind(self.confirmed.as_str())", '.bind("")']],
+	"a member whom only the site removed is asked about again and again": [
+		["if project.removed.contains(&reply.writer) {", "if false {"],
+	],
+	"the size of a file is not checked": [
+		["self.cloud.bounded(body, *size, *size)", "self.cloud.bounded(body, 0, 1 << 40)"],
+	],
+	"a result has no limit": [["self.cloud.bounded(body, 0, MAX_RESULT as u64)", "self.cloud.bounded(body, 0, 1 << 40)"]],
+	"bytes may trickle for ever": [
+		["Poll::Pending => match self.end.as_mut().poll(cx) {", "Poll::Pending => match Poll::<()>::Pending {"],
+	],
+	"a slow disk counts as a slow cloud": [
+		[
+			"let wrong = match Pin::new(&mut self.body).poll_read(cx, buffer) {",
+			`let late = self.end.as_mut().poll(cx).is_ready();
+			let wrong = match Pin::new(&mut self.body).poll_read(cx, buffer) {
+				_ if late => "late".into(),`,
+		],
+	],
+	"a result is stored before its files": [
+		[
+			"let mut all = Names::default();",
+			`run(db, Stmt::new("INSERT INTO results (hash, body, files, db, used) VALUES (?1, ?2, '[]', 500, unixepoch() / 86400)")
+				.bind(lookup.hash.as_str()).bind(body.as_slice())).await?;
+			run(db, word.note(&lookup.hash, body)).await?;
+			let mut all = Names::default();`,
+		],
+	],
+	"trees are not opened": [["for trees in [false, true] {", "for trees in [false] {"]],
+	"what names too many files is fetched": [["if all.list.len() > MAX_FILES {", "if false {"]],
+	"a tree that is too large is fetched": [["if larger(&named.trees, MAX_TREE) {", "if false {"]],
+	"a size below 0 is asked for": [["if larger(&all.list, lookup.project.max_bytes) {", "if false {"]],
+	"what cannot be stored is asked for again and again": [
+		[/asking\.missing\(lookup\.out\.now\(\)\);\s*lookup\.failed/, "let _ = &asking;\n lookup.failed"],
+	],
+	"a lookup of a file goes to the cloud": [
+		['Some(hash) if get && kind == "cas" =>', 'Some(hash) if get && kind == "cas" && hash.is_empty() =>'],
+	],
+	"a miss is not remembered": [["known.misses.insert(self.key.clone(), now);", "let _ = now;"]],
+	"an upload does not forget the miss": [["known.misses.remove(&key);", ""]],
+	"an upload does not count while the cloud is asked": [["known.asking.remove(&key);", ""]],
+	"nobody joins": [["if let Some(end) = all.get(&name) {", "if let Some(end) = all.get(&name).filter(|_| false) {"]],
+	"nobody joins for a file": [["self.files.join(key.clone(),", "self.files.join(uuid::Uuid::new_v4().to_string(),"]],
+	"who has joined takes over a refusal": [["Outcome::Refused(words) if mine =>", "Outcome::Refused(words) =>"]],
+	"a fill that has joined takes over a refusal": [
+		["Outcome::Refused(_) if !mine => {}", "Outcome::Refused(_) if false => {}"],
+	],
+	"a fill ends with the time of its lookup": [
+		[
+			"                work.await\n",
+			"                tokio::time::timeout(LOOKUP, work).await.unwrap_or(Outcome::Unsure)\n",
+		],
+	],
+	"a lookup has no time limit": [["Instant::now() + LOOKUP;", "Instant::now() + 9 * LOOKUP;"]],
+	"a late lookup is not counted": [["cloud.looked_up(false, visit.out);", ""]],
+	"there is no end of questions at once": [["const QUESTIONS: usize = 64;", "const QUESTIONS: usize = 640;"]],
+	"there is no end of files at once": [["const FILES: usize = 32;", "const FILES: usize = 320;"]],
+	"held results are served for 8 days": [["const HELD: i64 = 7;", "const HELD: i64 = 8;"]],
+	"held results are served for 6 days": [["const HELD: i64 = 7;", "const HELD: i64 = 6;"]],
+	"a held result of an older epoch is served": [["results.epoch = cloud.epoch\n", "1\n"]],
+	"what the store has now is not looked at again": [
+		["if still.rows.is_empty() { not_stored() }", "if false { not_stored() }"],
+	],
+	"a 401 is a miss": [["(status == 401).then_some(words)", "None.or(words.is_empty().then_some(words))"]],
+	"a 507 is handed on": [["(status == 401).then_some(words)", "(status != 0).then_some(words)"]],
+	"a full site asks": [["let no_room = state.full ||", "let no_room ="]],
+	"a site without room asks on": [["lock(&self.known).closed.insert(name, now);", "let _ = (name, now);"]],
+	"a site without room does not wake the timer": [["no_room(), closed()]", "no_room()]"]],
+	"what a full site holds is not confirmed": [['if no_room && !row.is("held") {', "if no_room {"]],
+	"its own disk counts as a bad cloud": [
+		[
+			"        let answer = put?;\n",
+			"        let answer = match put {\n Ok(answer) => answer,\n Err(_) => {\n for _ in 0..3 {\n self.cloud.broken(p.out);\n }\n return Ok(Outcome::Unsure);\n }\n };\n",
+		],
+	],
 };
 
 /** The probes that only the scripted cases notice. Those over HTTP notice all the others. */
