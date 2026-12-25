@@ -252,6 +252,8 @@ rust-probes:
     - export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
     - mise install
     - npm ci --ignore-scripts --prefer-offline
+    # Gets the toolchain once. The probes run side by side, and would get in each other's way.
+    - cargo --version
   script:
     - node test/probe.ts rust
 
