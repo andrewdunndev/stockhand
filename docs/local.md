@@ -65,7 +65,7 @@ You need [Podman](https://podman.io) and systemd. Take `<tag>` from the
    ```sh
    sudo systemctl daemon-reload
    sudo systemctl start stockhand
-   curl -i http://127.0.0.1:8080/healthz
+   curl -i --retry 5 --retry-connrefused http://127.0.0.1:8080/healthz
    ```
 
 4. Put your proxy in front. With Caddy this is all, if it has a certificate for the name:
@@ -76,7 +76,19 @@ You need [Podman](https://podman.io) and systemd. Take `<tag>` from the
    }
    ```
 
+   For a name that only your network knows, add the line `tls internal`: Caddy then makes the certificate itself. Every
+   machine that uses the cache must trust Caddy's authority. With Fedora's package that is the file
+   `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`.
+
 Then [check](../README.md#check-that-it-works) and [use](../README.md#use-it) it as the README says.
+
+Bazel does not use the machine's list of trusted authorities. With a private one, as from `tls internal`, it warns
+`General OpenSslEngine problem` and builds without the cache. Name the list in `.bazelrc`, here Fedora's, which
+`update-ca-trust` writes:
+
+```
+startup --host_jvm_args=-Djavax.net.ssl.trustStore=/etc/pki/ca-trust/extracted/java/cacerts
+```
 
 Without a container, download `stockhand-linux-amd64` from the release, set `data` to a folder that its user may
 write to, and run `stockhand serve <file>`. It needs nothing else on the machine.
@@ -119,8 +131,9 @@ that opens TLS does not work.
   if it is red.
 - The log is on stdout, errors on stderr: `journalctl -u stockhand`. Its [lines](reference.md#log-lines) are the
   Worker's.
-- With `"metrics": "0.0.0.0:9090"`, `GET /metrics` on that address answers in Prometheus' format. It names your
-  projects and asks for no token, so do not publish it.
+- With `"metrics": "0.0.0.0:9090"`, `GET /metrics` on that address answers in Prometheus' format. To reach it from the
+  machine itself, add `PublishPort=127.0.0.1:9090:9090` to `stockhand.container`. It names your projects and asks for no
+  token, so do not open it to others.
 
 | Metric | Labels |
 | --- | --- |
