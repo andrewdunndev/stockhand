@@ -1,7 +1,7 @@
 import type { Plugin } from "vite";
 
 /** Text to find in src/cache.ts, what to put there, and how often it occurs. */
-type Edit = [find: string | RegExp, replace: string, times?: number];
+export type Edit = [find: string | RegExp, replace: string, times?: number];
 
 const CLOCK_TOUCH = `UPDATE files SET used = \${TODAY} WHERE used < \${TODAY} AND hash IN`;
 
@@ -198,6 +198,130 @@ export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
 		file: "app.ts",
 		edits: [["if (!identity) {", 'if (!identity && kind !== "usage") {']],
 	},
+};
+
+const OF_RESULT = "(SELECT value FROM results, json_each(results.files) WHERE results.hash = ?1)";
+/**
+ * The same rules in crates/stockhand-core/src/, where an edit above does not find its text. That is searched in all
+ * files there: SQL's names stand in sql.rs.
+ */
+export const rustEdits: Record<string, Edit[]> = {
+	"the minimum age is 0": [["const GRACE: i64 = 2;", "const GRACE: i64 = 0;"]],
+	"files are evicted before results": [
+		[
+			/( {4}loop \{\n {8}let delete = Stmt::new\(sql!\(\n\s*"DELETE FROM results.*?\n {4}\}\n)( {4}loop \{.*?\n {4}\}\n)/s,
+			"$2$1",
+		],
+		[" AND NOT EXISTS (SELECT 1 FROM results WHERE used <= ?1)", ""],
+	],
+	"keys are stable": [["p.out.upload_id()", '"00000000-0000-4000-8000-000000000000"']],
+	"a result GET does not touch the files": [
+		[/Stmt::new\(touch_files\(\)\)\.bind\(hash\),(\s*read\.clone\(\),)/, 'Stmt::new("SELECT 1"),$1'],
+	],
+	"a result PUT does not touch the files": [
+		[/Stmt::new\(touch_files\(\)\)\.bind\(hash\),(\s*Stmt::new)/, 'Stmt::new("SELECT 1"),$1'],
+	],
+	"the row is written before the object": [
+		[/( {4}match bucket\.put.*?\n {4}\}\n)( {4}\/\/ If this batch.*?\.await\?;\n)/s, "$2$1"],
+	],
+	"the sweep ignores age": [["ours.filter(|object| object.uploaded < now - 86400)", "ours"]],
+	"the sweep takes what is not ours": [[".filter(|object| is_our_key(&object.key))", ""]],
+	"a result PUT touches the files first, by the clock": [
+		[
+			/(Stmt::new\(sql!\(\s*"INSERT INTO results .*?)Stmt::new\(touch_files\(\)\)\.bind\(hash\),/s,
+			`Stmt::new(sql!("${CLOCK_TOUCH} (SELECT value FROM json_each(?1))")).bind(files.as_str()),\n$1`,
+		],
+		["let [inserted, _, after] = done;", "let [_, inserted, after] = done;"],
+	],
+	"a result GET touches the files first, by the clock": [
+		[
+			/(Stmt::new\(touch_result\(\)\).*?)Stmt::new\(touch_files\(\)\)\.bind\(hash\),/s,
+			`Stmt::new(sql!("${CLOCK_TOUCH} ${OF_RESULT}")).bind(hash),\n$1`,
+		],
+	],
+	"files are touched by the clock, not to their result's day": [
+		[/"UPDATE files SET used = \(SELECT used FROM results.*?"/s, `"${CLOCK_TOUCH} ${OF_RESULT}"`],
+	],
+	"a result PUT does not check emptying": [
+		[/(INSERT INTO results .*?WHERE) NOT emptying AND/s, "$1"],
+		["} else if state.emptying != 0 {\n        Answer::new(507, EMPTIED)\n    }", "}"],
+	],
+	"a file PUT touches past the limit on rows": [
+		["WHERE NOT emptying AND NOT spent AND NOT no_rows)", "WHERE NOT emptying AND NOT spent)"],
+	],
+	"a result is touched past the limit on rows": [
+		[`AND used < \${TODAY} AND \${MAY_WRITE}"`, `AND used < \${TODAY} AND ?1 = ?1"`],
+		["&& state.spent == 0 && state.no_rows == 0 &&", "&& state.spent == 0 &&"],
+	],
+	"a later result replaces the first": [
+		[`WHERE results.writer IN \${REMOVED}"`, 'WHERE ?1 = ?1"'],
+		["if let Some(first) = &stored.body {", "if let Some(first) = stored.body.as_ref().filter(|_| false) {"],
+	],
+	"a removed member's result is served": [[`AND NOT emptying AND writer NOT IN \${REMOVED}"`, 'AND NOT emptying"']],
+	"the timer leaves a removed member's results": [["deleted += remove_writers(p).await?;", ""]],
+
+	"a file GET stops at the limit, not a tenth above": [
+		[/limits\(p, 11\)(\)\s*\.bind\(hash\);\s*let \(state, row\))/, "limits(p, 10)$1"],
+	],
+	"a result whose files could not be touched is served": [
+		["if kept.stale && no_rows != 0 {", "if false {"],
+		["Some(body) if !kept.stale =>", "Some(body) =>"],
+	],
+	"a file that could not be touched counts as kept": [
+		["if !fresh.rows.is_empty() || touched.changes != 0 {", "if !fresh.rows.is_empty() || touched.changes >= 0 {"],
+	],
+	"a removed member's result is not replaced": [
+		[`WHERE results.writer IN \${REMOVED}"`, `WHERE 0 AND results.writer IN \${REMOVED}"`],
+	],
+	"a kept result is not touched": [
+		[
+			"if let Some(first) = &stored.body {",
+			'if stored.body.is_some() {\n return Ok(Some(Answer::new(200, "")));\n }\n if let Some(first) = &stored.body {',
+		],
+	],
+	"a member confirms their own result": [["|| p.writer == *writer", ""]],
+	"a result from before the farm is compared": [["|| writer.is_empty()", ""]],
+	"a confirmed result is compared again": [["|| (!confirmed.is_empty() && confirmed != DIFFERS)", ""]],
+	"a difference is cleared by the next member who agrees": [
+		["if differs.is_none() && !confirmed.is_empty() {", "if false {"],
+		[`AND \${CONFIRMED} = '' AND`, "AND"],
+	],
+	"a small batch is always counted": [["p.out.chance() * (SAMPLE as f64) < rows as f64", "0 < rows"]],
+	"a large batch counts as 1,000 rows": [["rows.max(SAMPLE)", "SAMPLE"]],
+	"the epoch does not name who was removed": [["json!([removed, emptying,", "json!([emptying,"]],
+
+	"any runner may write": [["&& (farm.is_none() || member.is_some())", ""]],
+	"a listed runner needs no write rule": [[/let writes = .*;/, "let writes = member.is_some();"]],
+	"GitLab's own runners count as a member's": [
+		['claims.get("runner_environment").and_then(Json::as_str) == Some("self-hosted")', "true"],
+	],
+	"an unknown key in a farm member passes": [[/known_keys\(\s*"a farm member",.*?\)\?;/s, ""]],
+	"an unknown key in a reader passes": [[/known_keys\("a reader",.*\?;/, ""]],
+	"a name may be in farm and in removed": [["removed.iter().any(|name| name == member)", "false"]],
+	"the executable bit is not compared": [['if number(value, 4)? != 0 { "executable" } else { "file" }', '"file"']],
+	"the size is not compared": [["{hash}, {size} bytes", "{hash}"]],
+	"inline contents are not compared": [["if inner == 5 {", "if inner == 0 {"]],
+	"a byte order mark is not compared": [
+		['Malformed("a text is not UTF-8"))?;', "Malformed(\"a text is not UTF-8\"))?.trim_start_matches('\\u{feff}');"],
+	],
+	"a reader's own limit is not passed on": [["max_requests_day: reader.max_requests_day,", "max_requests_day: None,"]],
+	"stdout is compared": [
+		[
+			"6 | 8 => read.files.push(digest_of(value)?.hash),",
+			"6 | 8 => {\n read.files.push(digest_of(value)?.hash);\n output(value, String::new())?;\n }",
+		],
+	],
+	"another project is asked for its usage": [
+		[
+			"let Some(identity) = who.identify(head.login, config, audience.as_deref()).await? else {",
+			`let stranger = crate::identity::Identity {
+				name: String::new(), access: Access::Read, who: String::new(), writer: String::new(),
+				max_requests_day: None, max_rows_day: None,
+			};
+			let identity = who.identify(head.login, config, audience.as_deref()).await?;
+			let Some(identity) = identity.or((kind == "usage").then_some(stranger)) else {`,
+		],
+	],
 };
 
 /** The probes that only the scripted cases notice. Those over HTTP notice all the others. */

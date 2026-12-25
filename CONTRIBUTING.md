@@ -33,7 +33,7 @@ It must stay in the foreground, write its log to stdout or stderr, and have the 
 `my-app`, `usage` and `old`, each with stores of its own. The suite makes the tables. Beside the paths of the
 cache it answers `POST /test`, with which a test changes settings, stores, clock and chance; `Ask` and
 `Told` in `test/worker.ts` describe it. A program that is shipped must not have that path.
-`WITHOUT=d1-bill` leaves out the two cases about rows as D1 bills them.
+`WITHOUT=d1-bill` says that a row written counts as one, and not as D1 bills it.
 
 Two files run inside the Workers runtime instead, since they decide the order of the calls to the stores:
 the race test and `test/scripted.test.ts`. Rust has the same scripted cases in

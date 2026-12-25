@@ -323,8 +323,8 @@ describe("counting written rows", () => {
 		},
 	);
 
-	it.skipIf(WITHOUT)("takes a touch by its size, and one of over 1,000 rows as it is", async () => {
-		await sql(`${numbers(600)} INSERT INTO files (hash, data, size, db, used)
+	it("takes a touch by its size, and one of over 1,000 rows as it is", async () => {
+		await sql(`${numbers(1100)} INSERT INTO files (hash, data, size, db, used)
 			SELECT printf('%064x', i), x'', 0, 500, 0 FROM n`);
 		await put(`ac/${ACTION}`, actionResult(await hashes("files")), { as: member("bob") });
 		await sql("DELETE FROM usage");
@@ -332,11 +332,13 @@ describe("counting written rows", () => {
 		await age("results", ACTION, 1);
 		await sql("UPDATE files SET used = used - 1");
 		expect((await ask(`ac/${ACTION}`, 0.9999)).status).toBe(200);
-		expect(await rows()).toBe(1202);
+		// D1 bills the index too.
+		const touched = WITHOUT ? 1101 : 2202;
+		expect(await rows()).toBe(touched);
 		const [{ today }] = await sql(`SELECT ${DAYS} AS today`);
-		expect(await dump("usage")).toEqual(["*", "bob"].map((who) => ({ who, day: today, requests: 0, rows: 1202 })));
+		expect(await dump("usage")).toEqual(["*", "bob"].map((who) => ({ who, day: today, requests: 0, rows: touched })));
 		// Nothing written, nothing counted.
 		expect((await ask(`ac/${ACTION}`, 0.001)).status).toBe(200);
-		expect(await rows()).toBe(1202);
+		expect(await rows()).toBe(touched);
 	});
 });
