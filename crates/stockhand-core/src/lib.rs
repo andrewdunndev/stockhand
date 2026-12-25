@@ -8,7 +8,7 @@ pub mod config;
 pub mod identity;
 mod result;
 mod sql;
-mod usage;
+pub mod usage;
 
 use std::fmt;
 use std::sync::Arc;

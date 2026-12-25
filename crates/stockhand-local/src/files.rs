@@ -26,9 +26,10 @@ pub struct Files {
 pub type Body = Box<dyn AsyncRead + Send + Unpin>;
 
 impl Files {
-    /// Makes the folders if they are not there.
+    /// Makes the folders if they are not there. No other program may use them: what is on its way is deleted.
     pub fn open(folder: &Path) -> Result<Self> {
         let (blobs, tmp) = (folder.join("blobs"), folder.join("tmp"));
+        found(std::fs::remove_dir_all(&tmp)).map_err(at(&tmp))?;
         for path in [&blobs, &tmp] {
             std::fs::create_dir_all(path).map_err(at(path))?;
         }

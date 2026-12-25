@@ -12,6 +12,11 @@ use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
+/// In order. A database's `user_version` is the number of those that it has.
+const MIGRATIONS: [&str; 2] = [
+    include_str!("../../../migrations/0001_init.sql"),
+    include_str!("../../../migrations/0002_limits.sql"),
+];
 /// How long a request waits for those before it.
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -50,6 +55,28 @@ impl Database {
         let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
         connection.create_scalar_function("unixepoch", 0, flags, move |_| Ok(told.load(Relaxed)))?;
         Ok(Database { connection, clock, now })
+    }
+
+    /// Brings the tables up to date, each step whole or not at all.
+    pub fn migrate(&mut self) -> Result<()> {
+        let version = self
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0));
+        let version: u32 = version.map_err(failed)?;
+        let version = version as usize;
+        if version > MIGRATIONS.len() {
+            let error = "a newer stockhand has changed this database, start that one or a later one";
+            return Err(Error(error.into()));
+        }
+        for (number, text) in (1..).zip(MIGRATIONS).skip(version) {
+            let migrated = self.transaction(|connection, tick| {
+                tick();
+                connection.execute_batch(text)?;
+                connection.pragma_update(None, "user_version", number)
+            });
+            migrated.map_err(|error| Error(format!("migration {number}: {error}")))?;
+        }
+        Ok(())
     }
 
     /// Runs all statements, or none if one fails.

@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::io::{self, ErrorKind};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -15,14 +15,15 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
 use stockhand_core::Outside;
-use stockhand_core::app::{Head, Site, serve};
+use stockhand_core::app::{Head, Served, Site, serve};
 use stockhand_core::cache::Body as Content;
 use stockhand_core::identity::Identify;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, copy, sink};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tokio::time::{Sleep, sleep};
+use tokio::time::{Sleep, sleep, timeout};
 use tokio_util::io::StreamReader;
+use tokio_util::sync::CancellationToken;
 
 use crate::database::Shared;
 use crate::files::{BUFFER, Body, Files};
@@ -36,14 +37,17 @@ const IDLE: Duration = Duration::from_secs(180);
 const PIECE: Duration = Duration::from_secs(30);
 /// What is read of a body that nobody wants. A client that is still sending may never see its answer.
 const UNWANTED: u64 = 100_000_000;
+/// For what still runs at a stop. Podman kills after 10 s.
+const LAST: Duration = Duration::from_secs(8);
 
 pub type Answer = Response<UnsyncBoxBody<Bytes, io::Error>>;
 
-/// Serves until it is dropped. Each request runs in a task of its own: it goes on when its client hangs up, and a panic
-/// costs only that request.
+/// Serves until `stop`, and then finishes what runs. Each request runs in a task of its own: it goes on when its client
+/// hangs up, and a panic costs only that request.
 pub async fn listen<F>(
     listener: TcpListener,
     out: impl Outside + Clone + Send + Sync + 'static,
+    stop: CancellationToken,
     answer: impl Fn(Request<Incoming>) -> F + Clone + Send + 'static,
 ) where
     F: Future<Output = Answer> + Send + 'static,
@@ -53,8 +57,12 @@ pub async fn listen<F>(
         .header_read_timeout(IDLE)
         .max_buf_size(2 * BUFFER);
     let connections = Arc::new(Semaphore::new(CONNECTIONS));
-    while let Ok(place) = Arc::clone(&connections).acquire_owned().await {
-        let stream = match listener.accept().await {
+    let next = async || {
+        let place = Arc::clone(&connections).acquire_owned().await;
+        (place, listener.accept().await)
+    };
+    while let Some((place, accepted)) = stop.run_until_cancelled(next()).await {
+        let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(error) => {
                 let line = json!({ "kind": "server", "error": error.to_string() });
@@ -64,9 +72,15 @@ pub async fn listen<F>(
                 continue;
             }
         };
-        let (out, answer) = (out.clone(), answer.clone());
+        let (out, answer, stop) = (out.clone(), answer.clone(), stop.clone());
+        let place = Arc::new(place);
         let service = service_fn(move |request| {
-            let task = tokio::spawn(answer(request));
+            let (answer, place) = (answer(request), Arc::clone(&place));
+            let task = tokio::spawn(async move {
+                // Also when the connection has gone.
+                let _place = place;
+                answer.await
+            });
             let out = out.clone();
             async move {
                 let answer = task.await.unwrap_or_else(|panic| {
@@ -82,19 +96,26 @@ pub async fn listen<F>(
         });
         let connection = http.serve_connection(TokioIo::new(stream), service);
         tokio::spawn(async move {
+            let mut connection = pin!(connection);
             // It ends in an error when the client breaks it off, which is no news.
-            let _ = connection.await;
-            drop(place);
+            if stop.run_until_cancelled(connection.as_mut()).await.is_none() {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
         });
     }
+    // Nobody may connect any more, and all places are free when nothing runs.
+    drop(listener);
+    let _ = timeout(LAST, connections.acquire_many(CONNECTIONS as u32)).await;
 }
 
-/// Lets the core answer one request.
+/// Lets the core answer one request. `look` sees the answer first.
 pub async fn respond(
     site: &Site<Shared, Files>,
     who: &impl Identify,
     out: &impl Outside,
     request: Request<Incoming>,
+    look: impl FnOnce(&Served<Body>),
 ) -> Answer {
     let (parts, incoming) = request.into_parts();
     let header = |name: HeaderName| {
@@ -115,6 +136,7 @@ pub async fn respond(
         end: None,
     });
     let served = serve(site, head, &mut body, who, out).await;
+    look(&served);
     // An error only means that the client has gone.
     let _ = copy(&mut body.take(UNWANTED), &mut sink()).await;
 

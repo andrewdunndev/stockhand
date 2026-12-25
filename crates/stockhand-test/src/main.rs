@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -19,8 +20,10 @@ use stockhand_core::{Blobs, Error, Outside, Result, Row, failed};
 use stockhand_local::database::{Database, Shared, run};
 use stockhand_local::files::{Body, Files};
 use stockhand_local::outside::World;
+use stockhand_local::program;
 use stockhand_local::server::{self, Answer};
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 const PROJECTS: [&str; 5] = ["one", "two", "my-app", "usage", "old"];
 /// The Worker's.
@@ -56,25 +59,25 @@ struct Outer {
 }
 impl Outside for Outer {
     fn now(&self) -> i64 {
-        World.now() + self.ahead.load(Relaxed) * 1000
+        World::default().now() + self.ahead.load(Relaxed) * 1000
     }
     fn chance(&self) -> f64 {
         self.chance
     }
     fn upload_id(&self) -> String {
-        World.upload_id()
+        World::default().upload_id()
     }
     fn log(&self, error: bool, line: &str) {
-        World.log(error, line);
+        World::default().log(error, line);
     }
     async fn sleep(&self, ms: u32) {
-        World.sleep(ms).await;
+        World::default().sleep(ms).await;
     }
     async fn fetch(&self, url: &str) -> Result<Vec<u8>> {
         if url != "https://gitlab.com/oauth/discovery/keys" {
             return Err(Error(format!("a test may not fetch {url}")));
         }
-        World.fetch(&self.keys_url).await
+        World::default().fetch(&self.keys_url).await
     }
 }
 
@@ -102,7 +105,7 @@ impl Bench {
 
     async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Answer {
         if request.uri().path() != "/test" {
-            return server::respond(&self.site(), &self.who, &self.out(), request).await;
+            return server::respond(&self.site(), &self.who, &self.out(), request, |_| {}).await;
         }
         let body = request.into_body().collect().await.unwrap().to_bytes();
         match self.tell(&serde_json::from_slice(&body).unwrap()).await {
@@ -185,7 +188,7 @@ async fn bench() -> Result<()> {
         let folder = Path::new(&state).join(name);
         let files = Files::open(&folder)?;
         let ahead = Arc::clone(&ahead);
-        let clock = Box::new(move || World.now() / 1000 + ahead.load(Relaxed));
+        let clock = Box::new(move || World::default().now() / 1000 + ahead.load(Relaxed));
         let database = Database::open(&folder.join("db.sqlite"), clock)?;
         stores.insert(name, (Shared::new(database), files));
     }
@@ -207,16 +210,27 @@ async fn bench() -> Result<()> {
         who: Gitlab::new(outer),
     });
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(failed)?;
-    server::listen(listener, World, move |request| Arc::clone(&bench).answer(request)).await;
+    server::listen(listener, World::default(), CancellationToken::new(), move |request| {
+        Arc::clone(&bench).answer(request)
+    })
+    .await;
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    // With arguments it is the shipped program, except that a test signs its tokens.
+    if std::env::args().len() > 1 {
+        let keys_url = std::env::var("KEYS_URL").expect("set KEYS_URL");
+        return program::main(World {
+            keys_url: Some(keys_url.leak()),
+        });
+    }
     // The runner holds the other end. When it dies in any way, nothing may stay behind.
     std::thread::spawn(|| {
         let _ = std::io::stdin().read_to_end(&mut vec![]);
         std::process::exit(0);
     });
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build();
-    runtime.map_err(failed)?.block_on(bench())
+    runtime.unwrap().block_on(bench()).unwrap();
+    ExitCode::SUCCESS
 }

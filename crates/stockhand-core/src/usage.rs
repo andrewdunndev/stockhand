@@ -1,6 +1,6 @@
 use serde_json::{Map, Value as Json, json};
 
-use crate::cache::{Answer, Body, Visit, each, only, per_day};
+use crate::cache::{Answer, Body, Project, Visit, condition, each, only, per_day};
 use crate::sql::{D1_CAP, sql};
 use crate::{Db, Result, Row, Stmt, Value};
 
@@ -19,15 +19,21 @@ mod prices {
 }
 const NOTE: &str = "an estimate at Cloudflare's list prices, without the plan's allowances: this month so far, and a whole month of storage at its present size; every hit is priced as a read from R2; CPU time, rows read, logs and the plan itself are left out";
 
+fn used() -> Stmt {
+    Stmt::new(sql!("SELECT bytes AS r2_bytes, objects AS r2_objects, puts, iif(day = ${TODAY}, puts_today, 0) AS puts_today,
+			requests, rows, gets, hits, refused, agreed, (SELECT count(*) FROM disagreements) AS disagreements FROM state"))
+}
+
 /// What the project uses, beside its limits. Reads no table that grows with the cache, since anyone with a token may ask.
 pub(crate) async fn usage<D: Db, B, O, S>(p: &Visit<'_, D, B, O>) -> Result<Answer<S>> {
     let project = p.project;
     let done = project
         .db
         .batch(vec![
-            Stmt::new(sql!("SELECT bytes AS r2_bytes, objects AS r2_objects, puts, iif(day = ${TODAY}, puts_today, 0) AS puts_today,
-			requests, rows, gets, hits, refused, agreed, (SELECT count(*) FROM disagreements) AS disagreements FROM state")),
-            Stmt::new(sql!("SELECT who, requests, rows FROM usage WHERE day = ${TODAY} ORDER BY who")),
+            used(),
+            Stmt::new(sql!(
+                "SELECT who, requests, rows FROM usage WHERE day = ${TODAY} ORDER BY who"
+            )),
         ])
         .await?;
     let d1_bytes = done.size;
@@ -71,6 +77,27 @@ pub(crate) async fn usage<D: Db, B, O, S>(p: &Visit<'_, D, B, O>) -> Result<Answ
     let mut answer = Answer::new(200, "usage");
     answer.body = Some(Body::Bytes(text.into_bytes()));
     Ok(answer)
+}
+
+/// What a program tells about a project beside its answers, in bytes.
+pub struct Figures {
+    pub blobs: i64,
+    pub database: i64,
+    pub max_bytes: i64,
+    /// Seconds since the last finished run.
+    pub age: i64,
+}
+
+pub(crate) async fn figures<D: Db, B>(p: &Project<D, B>) -> Result<Figures> {
+    let done = p.db.batch(vec![used()]).await?;
+    let database = done.size;
+    let [used] = each(done)?;
+    Ok(Figures {
+        blobs: only(used)?.int("r2_bytes"),
+        database,
+        max_bytes: p.max_bytes,
+        age: condition(p).await?.age,
+    })
 }
 
 fn number(row: &Row, column: &str) -> f64 {

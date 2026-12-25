@@ -221,6 +221,11 @@ pub(crate) fn is_spent<S>(answer: &Answer<S>) -> bool {
     SPENT.iter().any(|outcome| *outcome == answer.outcome)
 }
 
+/// Whether an hourly run might make the room that it asks for.
+pub(crate) fn wants_room<S>(answer: &Answer<S>) -> bool {
+    [full::<S>(), no_room()].iter().any(|one| one.outcome == answer.outcome)
+}
+
 /// Why a batch stored nothing, from the state it read itself: a later look may find another.
 fn refusal<S>(state: &State, otherwise: Answer<S>) -> Answer<S> {
     if state.spent != 0 {

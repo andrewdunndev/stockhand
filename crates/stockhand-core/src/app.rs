@@ -4,12 +4,12 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::cache::{
     Answer, Body, Counts, MAX_RESULT, Project, SAMPLE, Visit, condition, count, epoch, get_file, get_result, is_spent,
-    long_result, maintain, put_file, put_result,
+    long_result, maintain, put_file, put_result, wants_room,
 };
 use crate::config::{self, Config};
 use crate::identity::{Access, Identify};
 use crate::result::is_hash;
-use crate::usage::usage;
+use crate::usage::{self, Figures};
 use crate::{Blobs, Db, Error, Outside, Result};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -65,6 +65,12 @@ pub struct Served<S> {
     pub status: u16,
     pub headers: Vec<(&'static str, String)>,
     pub body: Option<Body<S>>,
+    /// Only if the login was valid: strangers may ask for any name.
+    pub project: Option<String>,
+    /// `ac`, `cas`, `usage`, or `other` for any other path.
+    pub kind: String,
+    /// Whether it was refused for want of room, which `tick` may make.
+    pub wants_room: bool,
 }
 
 type Line = Map<String, Json>;
@@ -126,6 +132,7 @@ pub async fn serve<D: Db, B: Blobs>(
         add("ms", (out.now() - start).into());
         out.log(line.contains_key("error"), &Json::Object(line).to_string());
     }
+    let wants_room = wants_room(&answer);
     if answer.status == 401 {
         headers.push(("WWW-Authenticate", r#"Basic realm="stockhand""#.into()));
     }
@@ -151,10 +158,14 @@ pub async fn serve<D: Db, B: Blobs>(
     if body.is_some() {
         headers.push(("Content-Type", kind.into()));
     }
+    let word = |name: &str| line.get(name).and_then(Json::as_str).map(String::from);
     Served {
         status: answer.status,
         headers,
         body,
+        project: word("project").filter(|_| line.contains_key("who")),
+        kind: word("kind").unwrap_or("other".into()),
+        wants_room,
     }
 }
 
@@ -232,7 +243,7 @@ async fn route<D: Db, B: Blobs, O: Outside>(
         seen: None,
     };
     let answer = match hash {
-        None => usage(&visit).await,
+        None => usage::usage(&visit).await,
         Some(hash) if get && kind == "cas" => get_file(&mut visit, hash).await,
         Some(hash) if get => get_result(&mut visit, hash).await,
         Some(_) if identity.access != Access::Write => Ok(Answer::new(403, "this token may only read")),
@@ -305,6 +316,17 @@ async fn health<D: Db, B, S>(site: &Site<D, B>) -> Result<Answer<S>> {
     let mut answer = Answer::new(status, outcome);
     answer.body = Some(Body::Bytes(text.to_string().into()));
     Ok(answer)
+}
+
+/// What each project holds, by name. One whose settings are wrong has no figures.
+pub async fn figures<D: Db, B>(site: &Site<D, B>) -> Vec<(&str, Result<Figures>)> {
+    let mut all = vec![];
+    for (name, opened) in &site.projects {
+        if let Ok(opened) = opened {
+            all.push((name.as_str(), usage::figures(&opened.project).await));
+        }
+    }
+    all
 }
 
 /// The hourly timer. One project's error does not stop the next.
