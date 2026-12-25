@@ -88,6 +88,12 @@ describe("a farm", () => {
 		]);
 	});
 
+	it("says known when another member's result differs", async () => {
+		const outcome = (response: Response) => [response.status, response.headers.get("X-Stockhand-Outcome")];
+		expect(outcome(await put(path, await result("a"), { as: member("ann") }))).toEqual([200, "stored"]);
+		expect(outcome(await put(path, await result("b"), { as: member("bob") }))).toEqual([200, "known"]);
+	});
+
 	it("does not compare with a result from before the farm", async () => {
 		const [first, later] = [await result("a"), await result("b")];
 		await set({ farm: undefined });

@@ -649,7 +649,7 @@ async fn store_result<D: Db, B: Blobs, O: Outside>(
     let missing = || Answer::new(409, "a file this result names is not stored, upload the files first");
     let result = read_result(body)?;
     let mut named = Names::default();
-    named.extend(result.files.iter().chain(&result.trees).cloned());
+    named.extend(result.files.iter().chain(&result.trees));
     if named.list.len() > MAX_FILES {
         return Ok(Some(many_files()));
     }
@@ -667,7 +667,7 @@ async fn store_result<D: Db, B: Blobs, O: Outside>(
     }
 
     let mut trees = Names::default();
-    trees.extend(result.trees);
+    trees.extend(&result.trees);
     for tree in &trees.list {
         let file = get_file(p, tree).await?;
         if file.status == 507 {
@@ -683,7 +683,7 @@ async fn store_result<D: Db, B: Blobs, O: Outside>(
             Body::Bytes(bytes) => bytes,
             Body::Stream(_, mut stream) => bucket.read(&mut stream).await?,
         };
-        named.extend(read_tree(&bytes)?);
+        named.extend(&read_tree(&bytes)?);
         if named.list.len() > MAX_FILES {
             return Ok(Some(many_files()));
         }
@@ -738,10 +738,10 @@ struct Names {
     seen: HashSet<String>,
 }
 impl Names {
-    fn extend(&mut self, names: impl IntoIterator<Item = String>) {
-        for name in names {
-            if name != EMPTY && self.seen.insert(name.clone()) {
-                self.list.push(name);
+    fn extend<'a>(&mut self, files: impl IntoIterator<Item = &'a crate::result::Digest>) {
+        for file in files {
+            if file.hash != EMPTY && self.seen.insert(file.hash.clone()) {
+                self.list.push(file.hash.clone());
             }
         }
     }
