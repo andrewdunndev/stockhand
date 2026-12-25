@@ -17,6 +17,7 @@ use stockhand_core::identity::{Access, Identify, Identity};
 use stockhand_core::{Blobs, Db, Done, Outside, Page, Result, Stmt, Stored, Value};
 use stockhand_local::database::Database;
 use stockhand_local::outside::World;
+use stockhand_test::action_result;
 
 const DEFAULTS: Defaults = Defaults {
     max_bytes: 1_000_000_000,
@@ -185,7 +186,7 @@ impl Stores {
     }
     /// A result that names a new file with these bytes.
     fn result(&self, bytes: &[u8]) -> Vec<u8> {
-        action_result(&self.store(bytes))
+        action_result(&[self.store(bytes)], &[], "")
     }
     /// Runs one statement, behind the program's back. Returns its rows.
     fn sql(&self, sql: &'static str, values: &[Value]) -> Vec<Vec<Value>> {
@@ -194,16 +195,6 @@ impl Stores {
         let rows = done.unwrap().results.remove(0).rows;
         rows.into_iter().map(|row| row.values).collect()
     }
-}
-
-/// An ActionResult with one output file, `out`.
-fn action_result(hash: &str) -> Vec<u8> {
-    let field = |number: u8, parts: &[&[u8]]| {
-        let bytes = parts.concat();
-        [&[number * 8 + 2, u8::try_from(bytes.len()).unwrap()], &bytes[..]].concat()
-    };
-    let digest = field(1, &[hash.as_bytes()]);
-    field(2, &[&field(1, &[b"out"]), &field(2, &[&digest])])
 }
 
 /// The farm members that wrote and confirmed a result, as the answer names them.
@@ -258,7 +249,7 @@ fn keeps_a_lost_objects_row_when_midnight_opens_the_limit_only_after_its_results
         .config
         .replace(json!({ "max_requests": 1000, "max_rows": 2000 }));
     let file = stores.store(&[b'.'; 20_000]);
-    stores.put_result("", &action_result(&file));
+    stores.put_result("", &action_result(std::slice::from_ref(&file), &[], ""));
     stores.0.objects.borrow_mut().clear();
     stores.sql(
         "INSERT INTO usage (who, day, rows) VALUES ('*', unixepoch() / 86400, 200)",

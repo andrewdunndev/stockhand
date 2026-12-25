@@ -4,8 +4,9 @@ pub const TOUCH: i64 = 1; // days before a use is written down again
 pub const GRACE: i64 = 2; // days a used row is safe; must stay above TOUCH
 pub const ROW: i64 = 500; // what a row costs the database besides its bytes
 pub const KEEP: i64 = 90; // days that the figures of a day and a disagreement stay
-pub const PAGE: i64 = 1000; // rows per delete
-pub const D1_CAP: i64 = 1_500_000_000;
+const SMALL: bool = cfg!(feature = "small");
+pub const PAGE: i64 = if SMALL { 3 } else { 1000 }; // rows per delete
+pub const D1_CAP: i64 = if SMALL { 24_000 } else { 1_500_000_000 };
 
 /// A name may stand in the texts above it only.
 #[rustfmt::skip]

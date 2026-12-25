@@ -8,6 +8,13 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "race"
+required-features = ["small"]
+
+[features]
+small = ["stockhand-core/small"]
+
 [dependencies]
 stockhand-core.workspace = true
 stockhand-local.workspace = true

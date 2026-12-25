@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Pages and a database so small that the race fills them with a few dozen files. For nothing else.
+small = []
+
 [dependencies]
 base64.workspace = true
 rsa.workspace = true
