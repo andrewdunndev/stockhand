@@ -1,5 +1,6 @@
 //! The rules of the cache, without any I/O of their own: a database, a store for large files and the world outside
-//! come in through traits. The modules have the names of the files in `src/` that they are ported from.
+//! come in through traits. The modules have the names of the files in `src/` that they are ported from, but `upstream` is
+//! only for a site.
 #![allow(async_fn_in_trait)] // The traits ask for no `Send`: nothing in a Worker has it.
 
 pub mod app;
@@ -8,10 +9,11 @@ pub mod config;
 pub mod identity;
 mod result;
 mod sql;
+pub mod upstream;
 pub mod usage;
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value as Json;
 
@@ -29,6 +31,11 @@ impl fmt::Display for Error {
 /// Makes an error out of any other.
 pub fn failed(error: impl fmt::Display) -> Error {
     Error(error.to_string())
+}
+
+/// Also after a panic of whoever had it.
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone, Debug, PartialEq)]

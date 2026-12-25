@@ -1,5 +1,6 @@
 //! The cache as one program, with SQLite and files.
 
+pub mod cloud;
 pub mod database;
 pub mod files;
 pub mod metrics;

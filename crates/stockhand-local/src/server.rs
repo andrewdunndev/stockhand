@@ -131,10 +131,7 @@ pub async fn respond(
         login: login.as_deref(),
         length: length.as_deref(),
     };
-    let mut body: Body = Box::new(Patient {
-        body: StreamReader::new(incoming.map_err(io::Error::other).into_data_stream()),
-        end: None,
-    });
+    let mut body = patient(incoming, PIECE);
     let served = serve(site, head, &mut body, who, out).await;
     look(&served);
     // An error only means that the client has gone.
@@ -143,12 +140,7 @@ pub async fn respond(
     let body = match served.body {
         None => whole(vec![]),
         Some(Content::Bytes(bytes)) => whole(bytes),
-        Some(Content::Stream(size, body)) => Reading {
-            body,
-            left: size as u64,
-            buffer: vec![0; BUFFER],
-        }
-        .boxed_unsync(),
+        Some(Content::Stream(size, body)) => Reading::new(size as u64, body).boxed_unsync(),
     };
     let mut answer = Response::new(body);
     *answer.status_mut() = status(served.status);
@@ -168,13 +160,22 @@ pub fn text(code: u16, text: impl Into<String>) -> Answer {
 fn status(code: u16) -> StatusCode {
     StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
-fn whole(bytes: Vec<u8>) -> UnsyncBoxBody<Bytes, io::Error> {
+pub fn whole(bytes: Vec<u8>) -> UnsyncBoxBody<Bytes, io::Error> {
     Full::from(bytes).map_err(|never| match never {}).boxed_unsync()
 }
 
-/// The body of a request, which fails if its next piece takes too long.
+/// What comes over the network, as a stream that fails if its next piece takes longer than `piece`.
+pub fn patient(incoming: Incoming, piece: Duration) -> Body {
+    Box::new(Patient {
+        body: StreamReader::new(incoming.map_err(io::Error::other).into_data_stream()),
+        piece,
+        end: None,
+    })
+}
+
 struct Patient<R> {
     body: R,
+    piece: Duration,
     /// Runs while a piece is waited for.
     end: Option<Pin<Box<Sleep>>>,
 }
@@ -184,17 +185,28 @@ impl<R: AsyncRead + Unpin> AsyncRead for Patient<R> {
             self.end = None;
             return Poll::Ready(read);
         }
-        let end = self.end.get_or_insert_with(|| Box::pin(sleep(PIECE)));
+        let piece = self.piece;
+        let end = self.end.get_or_insert_with(|| Box::pin(sleep(piece)));
         ready!(end.as_mut().poll(cx));
         Poll::Ready(Err(ErrorKind::TimedOut.into()))
     }
 }
 
-/// A file as the body of an answer. Its size is known, so the answer has a Content-Length.
-struct Reading {
+/// A stream as the body of a message. Its size is known, so the message has a Content-Length.
+pub struct Reading {
     body: Body,
     left: u64,
     buffer: Vec<u8>,
+}
+impl Reading {
+    pub fn new(size: u64, body: Body) -> Self {
+        let buffer = vec![0; BUFFER];
+        Reading {
+            body,
+            left: size,
+            buffer,
+        }
+    }
 }
 impl hyper::body::Body for Reading {
     type Data = Bytes;

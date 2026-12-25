@@ -18,8 +18,9 @@ stockhand-local = { path = "crates/stockhand-local" }
 base64 = "0.23.1"
 getrandom = "0.4.4"
 http-body-util = "0.1.5"
-hyper = { version = "1.13.1", features = ["http1", "server"] }
-hyper-util = { version = "0.1.22", features = ["tokio"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
+hyper-rustls = { version = "0.27.11", default-features = false, features = ["http1", "ring", "tls12", "webpki-roots"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "tokio"] }
 rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15"] }
 rusqlite = { version = "0.44.0", features = ["bundled", "functions", "limits"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }

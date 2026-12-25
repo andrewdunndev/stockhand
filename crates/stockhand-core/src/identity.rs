@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use base64::Engine;
 use base64::alphabet;
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::sha256;
 use crate::config::{Config, whole};
-use crate::{Error, Outside, Result, failed};
+use crate::{Error, Outside, Result, failed, lock};
 
 const GITLAB: &str = "https://gitlab.com";
 const KEYS_URL: &str = "https://gitlab.com/oauth/discovery/keys";
@@ -273,10 +273,6 @@ impl<O: Outside> Gitlab<O> {
         keys.tried = now;
         keys.asking.retain(|(number, _)| *number != mine);
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What is wrong with a rule. A mistake must never make a rule wider.

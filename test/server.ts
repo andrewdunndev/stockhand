@@ -10,7 +10,9 @@ import { exportJWK, generateKeyPair, type JWTHeaderParameters, SignJWT } from "j
 import type { Ask, Told } from "./worker.ts";
 
 const HOST = "127.0.0.1";
-const TARGET = process.env.TARGET ?? `node ${join(import.meta.dirname, "start.ts")}`;
+/** The Worker under `wrangler dev`. */
+export const WORKER = `node ${join(import.meta.dirname, "start.ts")}`;
+const TARGET = process.env.TARGET ?? WORKER;
 
 const running = new Set<ChildProcess>();
 /** With its process group, so that nothing it started goes on. Always as hard as a crash. */
@@ -155,8 +157,11 @@ export const MIGRATIONS = readdirSync(FOLDER)
 	.sort()
 	.map((name) => readFileSync(join(FOLDER, name), "utf8"));
 
-/** The program, its log, its stores and GitLab's keys, all for one test file. The stores have no tables yet. */
-export async function start() {
+/**
+ * The program, its log, its stores and GitLab's keys, all for one test file. The stores have no tables yet. `env` is
+ * for this program alone.
+ */
+export async function start(target = TARGET, env: Record<string, string> = {}) {
 	const state = temporary();
 	const good = (response: ServerResponse): unknown => response.end(keySet(jwk));
 	/** GitLab's side: how it answers, and how often it was asked. */
@@ -174,7 +179,7 @@ export async function start() {
 	let program: Program;
 	const run = async () => {
 		const port = await freePort();
-		program = await launch(TARGET.split(" "), port, { PORT: `${port}`, STATE: state, KEYS_URL });
+		program = await launch(target.split(" "), port, { PORT: `${port}`, STATE: state, KEYS_URL, ...env });
 		await ask({});
 	};
 

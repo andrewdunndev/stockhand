@@ -13,9 +13,10 @@ use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 /// In order. A database's `user_version` is the number of those that it has.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     include_str!("../../../migrations/0001_init.sql"),
     include_str!("../../../migrations/0002_limits.sql"),
+    include_str!("../migrations/site.sql"),
 ];
 /// How long a request waits for those before it.
 const WAIT: Duration = Duration::from_secs(5);

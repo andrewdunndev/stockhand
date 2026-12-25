@@ -2,6 +2,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rustls::crypto::CryptoProvider;
 use stockhand_core::identity::KEYS_TIMEOUT;
 use stockhand_core::{Error, Outside, Result, failed};
 use tokio::task::spawn_blocking;
@@ -54,15 +55,19 @@ impl Outside for World {
     }
 }
 
+/// What TLS uses here.
+#[expect(
+    deprecated,
+    reason = "it cannot do key exchange after quantum computers; a job's login has ended long before, and a door value can be changed"
+)]
+pub fn cryptography() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The status and the body of what a GET brings, within `KEYS_TIMEOUT`. Blocks its thread.
 pub fn ask(url: &str, proxy: Option<Proxy>) -> Result<(u16, Vec<u8>)> {
-    #[expect(
-        deprecated,
-        reason = "it cannot do key exchange after quantum computers, and what we fetch is public"
-    )]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = TlsConfig::builder()
-        .unversioned_rustls_crypto_provider(provider)
+        .unversioned_rustls_crypto_provider(Arc::new(cryptography()))
         .build();
     let config = Agent::config_builder()
         .tls_config(tls)

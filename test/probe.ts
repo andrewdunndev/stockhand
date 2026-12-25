@@ -1,7 +1,8 @@
 // Breaks one rule at a time in a copy of this repository, and runs the tests there: for each probe in
 // mutations.ts those over HTTP or the scripted ones, and the breaker's own for each of its. A test must notice
-// every time. `node test/probe.ts rust` does it to the Rust core, and with the race's mutations too, which for the
-// Worker are in race.test.ts. RACE_SEEDS and RACE_STEPS are as there.
+// every time. `node test/probe.ts rust` does it to the Rust program, and with the race's mutations too, which for the
+// Worker are in race.test.ts. RACE_SEEDS and RACE_STEPS are as there. `node test/probe.ts rust site` runs only the
+// probes about a site in front of a cloud, with their own tests.
 import { spawn } from "node:child_process";
 import {
 	cpSync,
@@ -16,11 +17,22 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { apply, breakerProbes, type Edit, mutations, otherProbes, probes, rustEdits, scripted } from "./mutations.ts";
+import {
+	apply,
+	breakerProbes,
+	type Edit,
+	mutations,
+	otherProbes,
+	probes,
+	rustEdits,
+	scripted,
+	siteProbes,
+} from "./mutations.ts";
 
 /** So many copies are tested side by side, each with one simulator. */
 const TOGETHER = 3;
 const RUST = process.argv[2] === "rust";
+const SITE = RUST && process.argv[3] === "site";
 const ROOT = join(import.meta.dirname, "..");
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "probe-")));
 process.on("exit", () => rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
@@ -83,9 +95,10 @@ interface Report {
 	testResults: { assertionResults: { status: string; title: string }[] }[];
 }
 // Not the comparison with Rust, which would notice every change of SQL, nor the shipped programs' own tests, which are
-// about their settings.
+// about their settings, nor those of a site, which has probes of its own.
 const files = readdirSync(import.meta.dirname).filter(
-	(name) => name.endsWith(".test.ts") && !["local.test.ts", "sql.test.ts", "worker.test.ts"].includes(name),
+	(name) =>
+		name.endsWith(".test.ts") && !["cloud.test.ts", "local.test.ts", "sql.test.ts", "worker.test.ts"].includes(name),
 );
 const suite = files.map((name) => `test/${name}`);
 const http = (change?: (copy: string) => void) => vitest("http", suite, change);
@@ -93,8 +106,8 @@ const inside = (change?: (copy: string) => void) => vitest("inside", ["test/scri
 
 type Job = [name: string, run: (worker: number) => Promise<string[]>, green?: true];
 
-/** Builds a changed core, and gives it to the race, to the scripted cases or to the suite. */
-async function rust(worker: number, test: "race" | "scripted" | "http", name?: string, edits: Edit[] = []) {
+/** Builds a changed program, and gives it to the race, to the scripted cases, to the suite or to the tests of a site. */
+async function rust(worker: number, test: "race" | "scripted" | "http" | "site", name?: string, edits: Edit[] = []) {
 	// One folder for each worker, so that what does not change is built once.
 	const copy = join(tmp, `rust-${worker}`);
 	rmSync(copy, { recursive: true, force: true });
@@ -102,31 +115,35 @@ async function rust(worker: number, test: "race" | "scripted" | "http", name?: s
 	// Without their old times, or cargo would take the last probe's program for this one's.
 	copyTo(copy, ["crates", "migrations", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]);
 	if (name) {
-		const core = join(copy, "crates/stockhand-core/src");
-		const names = readdirSync(core);
+		const paths = ["core", "local"].flatMap((crate) => {
+			const folder = join(copy, `crates/stockhand-${crate}/src`);
+			return readdirSync(folder).map((name) => join(folder, name));
+		});
 		const mark = "\n// The next file.\n";
-		const code = names.map((name) => readFileSync(join(core, name), "utf8")).join(mark);
+		const code = paths.map((path) => readFileSync(path, "utf8")).join(mark);
 		const changed = apply(name, code, rustEdits[name] ?? edits).split(mark);
-		for (const [i, name] of names.entries()) writeFileSync(join(core, name), changed[i]);
+		for (const [i, path] of paths.entries()) writeFileSync(path, changed[i]);
 	}
 	const target = join(tmp, `target-${worker}`);
 	const cargo = (...args: string[]) =>
 		run("cargo", [...args, "--locked", "-p", "stockhand-test"], copy, { CARGO_TARGET_DIR: target });
 	const { code, output } = await cargo(
 		"build",
-		...{ race: ["--bin", "race", "--features", "small"], scripted: ["--tests"], http: ["--bin", "stockhand-test"] }[
-			test
-		],
+		...{
+			race: ["--bin", "race", "--features", "small"],
+			scripted: ["--tests"],
+			http: ["--bin", "stockhand-test"],
+			site: ["--bin", "stockhand-test", "--test", "upstream"],
+		}[test],
 	);
 	if (code) throw new Error(`it does not build:\n${output.slice(-3000)}`);
-	if (test === "http") {
-		return vitest("http", suite, undefined, { TARGET: join(target, "debug/stockhand-test"), WITHOUT: "d1-bill" });
-	}
-	if (test === "scripted") {
-		const { code, output } = await cargo("test", "--test", "scripted");
+	const env = { TARGET: join(target, "debug/stockhand-test"), WITHOUT: "d1-bill" };
+	if (test === "http") return vitest("http", suite, undefined, env);
+	if (test !== "race") {
+		const { code, output } = await cargo("test", "--test", test === "site" ? "upstream" : test);
 		const failed = [...output.matchAll(/^test (.*) \.\.\. FAILED$/gm)].map((one) => one[1]);
 		if (!code !== !failed.length) throw new Error(`exit ${code}:\n${output.slice(-3000)}`);
-		return failed;
+		return test === "site" && !failed.length ? vitest("http", ["test/cloud.test.ts"], undefined, env) : failed;
 	}
 	const { RACE_SEEDS = "40", RACE_STEPS = "1000" } = process.env;
 	// It ends with the first seed that notices, as in race.test.ts.
@@ -150,6 +167,10 @@ async function breaker(name: string): Promise<string[]> {
 
 const all = { ...otherProbes };
 for (const [name, edits] of Object.entries(probes)) all[name] = { file: "cache.ts", edits };
+const ofSite: Job[] = [
+	["the source as it is, as a site", (worker) => rust(worker, "site"), true],
+	...Object.entries(siteProbes).map(([name, edits]): Job => [name, (worker) => rust(worker, "site", name, edits)]),
+];
 const jobs: Job[] = RUST
 	? [
 			["the source as it is, over HTTP", (worker) => rust(worker, "http"), true],
@@ -162,6 +183,7 @@ const jobs: Job[] = RUST
 					(worker) => rust(worker, scripted.has(name) ? "scripted" : "http", name, edits),
 				],
 			),
+			...ofSite,
 		]
 	: [
 			["the source as it is, over HTTP", () => http(), true],
@@ -180,7 +202,7 @@ const jobs: Job[] = RUST
 		];
 
 const wrong: string[] = [];
-const next = jobs.values();
+const next = (SITE ? ofSite : jobs).values();
 async function work(_: unknown, worker: number) {
 	for (const [name, run, green = false] of next) {
 		const began = Date.now();

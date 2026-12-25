@@ -182,7 +182,8 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 			const kept = await fetch(`${program.base}/one/cas/${hash}`, ann);
 			expect([kept.status, await kept.text()]).toEqual([200, "kept"]);
 			await program.end();
-			expect(database(version)).toBe(MIGRATIONS.length);
+			// And one that only this program has.
+			expect(database(version)).toBe(MIGRATIONS.length + 1);
 			// Nothing is done twice.
 			expect((await fetch(`${(await run()).base}/one/cas/${hash}`, ann)).status).toBe(200);
 		});
