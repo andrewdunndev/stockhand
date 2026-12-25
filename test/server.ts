@@ -211,6 +211,21 @@ export async function start() {
 			await cache.lines();
 			read = program.lines.length;
 		},
+		/**
+		 * What breaks the invariant: every file that a result names has a row at least as recently used, and every
+		 * key has its object.
+		 */
+		async broken(project = "one") {
+			const { rows, objects } = await ask({
+				project,
+				sql: [
+					`SELECT r.hash AS result, j.value AS file, NULL AS key FROM results r, json_each(r.files) j
+					LEFT JOIN files f ON f.hash = j.value WHERE f.hash IS NULL OR f.used < r.used
+					UNION ALL SELECT NULL, hash, key FROM files WHERE key IS NOT NULL`,
+				],
+			});
+			return rows.filter(({ key }) => !key || !objects.includes(String(key)));
+		},
 		/** A crash, and a new process with the same stores and settings. Only here may the clock go back. */
 		async restart(ahead = plan.ahead) {
 			await program.stop();

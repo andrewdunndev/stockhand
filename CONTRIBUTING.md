@@ -50,10 +50,15 @@ A probe in `test/mutations.ts` breaks the rule, and a test must notice. The race
 many requests at once. `node test/probe.ts` runs the others: it changes a copy of the source and runs the
 suite there, the scripted cases for those named in `scripted`, or `test/breaker.ts` for those of the breaker.
 
+### Kills
+
+`node test/kill.ts` kills the program 100 times in the middle of uploads. After each kill the stores must
+agree, and everything that got a 200 must still be there. It takes any `TARGET` too.
+
 ### Real Bazel
 
 `node test/bazel/run.ts <bazel>...` lets real Bazel build `test/bazel/workspace` against the same
-`TARGET`. It needs Linux and a C compiler; CI's `real-bazel` job runs it.
+`TARGET`. It needs Linux and a C compiler; CI's `real-bazel` and `rust-bazel` jobs run it.
 
 ## Conventions
 

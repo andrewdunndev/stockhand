@@ -176,6 +176,7 @@ rust-test:
     WITHOUT: d1-bill
   script:
     - npx vitest run --project http $(ls test/*.test.ts | grep -v worker)
+    - node test/kill.ts
 
 # The Worker under `wrangler dev`, met by the newest Bazel and by the last 8.x.
 real-bazel:
@@ -195,3 +196,10 @@ real-bazel:
     - echo "$SHA256  /tmp/bazel-$BAZEL" | sha256sum -c
     - chmod 755 "/tmp/bazel-$BAZEL"
     - node test/bazel/run.ts "/tmp/bazel-$BAZEL"
+
+# The same rows for the Rust program.
+rust-bazel:
+  extends: [real-bazel, .rust-rules]
+  needs: [rust-build]
+  variables:
+    TARGET: $CI_PROJECT_DIR/dist/stockhand-test
