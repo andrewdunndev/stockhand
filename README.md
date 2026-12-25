@@ -188,7 +188,8 @@ npx wrangler deploy
 ## More
 
 - [Reference](docs/reference.md): every setting, answer and log field, and a second project or person.
-- [Operations](docs/operations.md): limits, cost, keeping strangers out, emptying the cache, removing a project.
+- [Operations](docs/operations.md): limits, cost, keeping strangers out, stopping a flood, emptying the cache,
+  removing a project.
 - Help: [open an issue](https://gitlab.com/dunn.dev/stockhand/-/work_items), or report a vulnerability as
   [SECURITY.md](SECURITY.md) says. To change the code, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - License: [MIT](LICENSE). [forgehand](https://gitlab.com/dunn.dev/forgehand) is an optional companion project.

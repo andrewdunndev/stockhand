@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `breaker/`: a timer on a Linux host that blocks the cache for everyone when too many requests reach the
+  Worker, until a person opens it. [How to set it up](docs/operations.md#stop-a-flood-without-a-person).
+
 ## 0.2.0
 
 Run the `migrations` line of the [upgrade](README.md#upgrade) before you deploy. Everything stored stays.
