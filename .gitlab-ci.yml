@@ -163,6 +163,18 @@ rust-build:
       - dist/
     expire_in: 1 week
 
+# The suite against the static program. Two blocks are about D1's bill, and worker.test.ts about the shipped Worker.
+rust-test:
+  extends: [.node, .rust-rules]
+  stage: test
+  needs: [rust-build]
+  timeout: 15 minutes
+  variables:
+    TARGET: $CI_PROJECT_DIR/dist/stockhand-test
+    WITHOUT: d1-bill
+  script:
+    - npx vitest run --project http --exclude test/worker.test.ts
+
 # The Worker under `wrangler dev`, met by the newest Bazel and by the last 8.x.
 real-bazel:
   extends: .node
