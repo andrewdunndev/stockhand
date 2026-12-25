@@ -90,8 +90,9 @@ Bazel does not use the machine's list of trusted authorities. With a private one
 startup --host_jvm_args=-Djavax.net.ssl.trustStore=/etc/pki/ca-trust/extracted/java/cacerts
 ```
 
-Without a container, download `stockhand-linux-amd64` from the release, set `data` to a folder that its user may
-write to, and run `stockhand serve <file>`. It needs nothing else on the machine.
+Without a container, download `stockhand-linux-amd64` from the release, make it executable with `chmod +x`, set
+`data` to a folder that its user may write to, and run `./stockhand-linux-amd64 serve <file>`. It needs nothing
+else on the machine.
 
 ## Settings
 

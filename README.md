@@ -39,7 +39,7 @@ The examples set up one project, `my-app`. Its name appears in capitals with `_`
 1. Get the code, log in, and make the two stores. When Wrangler offers to change your configuration, answer no. Note
    the `database_id` that it prints.
    ```sh
-   git clone --branch v0.2.0 https://gitlab.com/dunn.dev/stockhand.git
+   git clone --branch v0.3.0 https://gitlab.com/dunn.dev/stockhand.git
    cd stockhand
    git switch -c deploy  # your own branch, for your configuration
    npm ci --ignore-scripts
@@ -100,7 +100,7 @@ curl -i --netrc "https://cache.example.com/my-app/cas/$(printf %064d 0)"
 curl -i -u "ann:wrong" "https://cache.example.com/my-app/cas/$(printf %064d 0)"
 ```
 
-1. `/healthz` answers 200 with `"version":"0.2.0"`. A 503 means that no project is set, one is
+1. `/healthz` answers 200 with `"version":"0.3.0"`. A 503 means that no project is set, one is
    misconfigured, or its [hourly run is late](docs/reference.md#healthz).
 2. Your token gets 404 `not stored`: the token is right, only the file is missing. A 401 here means that the token,
    its hash or the project's name is wrong.

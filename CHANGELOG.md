@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - The same cache as one program for your own network, with SQLite and files instead of Cloudflare: a static binary
   and a container image for Linux on x86-64. [How to run it](docs/local.md).

@@ -84,6 +84,9 @@ dashboard of your domain, can stop the others. Both have the action **Block**.
 2. Kept ready, but off: `http.host eq "cache.example.com"`. Turn it on when a flood comes through all
    the same, for example because the value leaked. While it is on, builds go on without the cache.
 
+Turn the first rule on before the host name exists. Strangers find a new name within minutes, probably from
+the public log of certificates: a name made for a trial got hundreds of requests from them at once.
+
 Give Bazel the value before you turn the first rule on. On your own machine, put this line into
 `user.bazelrc` in the project, and let Git ignore that file. A `~/.bazelrc` would send the value to the
 caches of all your projects.
@@ -104,8 +107,9 @@ cache. Do not use `--remote_cache_header`: Bazel 8.9.0 does not send it to a cac
 - To change the value, let the rule accept both for a while: `[*] in {"<old>" "<new>"}`.
 
 CI tests that Bazel 9.4.0 and 8.9.0 send the header and the login with every request, from the first one
-on. The rules themselves were not tried on a live domain: not that every plan accepts these expressions,
-and not that a blocked request is missing from the bill. After you turn the first rule on, check that
+on. The rules themselves were not tried on a live domain, nor whether every plan accepts these expressions.
+In the trial of the [next section](#stop-a-flood-without-a-person), the Worker's count did not rise with requests that
+such a rule had blocked. After you turn the first rule on, check that
 `curl -i https://cache.example.com/healthz` gets a 403 without the header and a 200 with it.
 
 ### Stop a flood without a person
@@ -147,6 +151,9 @@ To set it up:
    sudoedit /etc/stockhand-breaker/token /etc/stockhand-breaker/env
    ```
 
+   On an image-based Linux, `/usr/local/bin` can be read-only. Then put the script into a directory that
+   stays writable, and give its path in `ExecStart=` in the unit and in the commands below.
+
 5. Compare the two counts with the Worker's metrics in the dashboard. A wrong name of the Worker looks like no
    traffic. This changes nothing:
 
@@ -179,12 +186,16 @@ a host that still has its mark fills the list again.
 What it does not do:
 
 - It does not stop the first minutes of a flood. Cloudflare gives no number for how late its counts are, nor
-  for how soon a changed list applies everywhere.
+  for how soon a changed list applies everywhere. The trial below has what we saw once.
 - It does nothing while its host is down, and nobody is told. Watch the host too.
 - It covers only the hostname in the rule. The Worker must not be reachable at another one, such as a
   `workers.dev` address.
 - Cloudflare's counts are estimates from samples.
-- It was tested against a copy of Cloudflare's API, not on a live account. Step 7 is that test.
+- Its tests run against a copy of Cloudflare's API. It was tried once on a live account, on 2026-12-24, over
+  IPv4 and from one place. Cloudflare took the whole list of 735 entries. A burst of 2,000 requests was
+  missing from the counts 2 seconds later and complete in them after 62. Blocking and opening each worked
+  within 2 seconds, and the Worker did not count the blocked requests. IPv6, other places and the timer itself
+  were not tried, so do step 7.
 
 ## Refused builds
 
