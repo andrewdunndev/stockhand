@@ -129,7 +129,8 @@ async function rust(worker: number, test: "race" | "scripted" | "http", name?: s
 		return failed;
 	}
 	const { RACE_SEEDS = "40", RACE_STEPS = "1000" } = process.env;
-	const raced = await run(join(target, "debug/race"), [RACE_SEEDS, RACE_STEPS], copy);
+	// It ends with the first seed that notices, as in race.test.ts.
+	const raced = await run(join(target, "debug/race"), name ? ["500", "2000"] : [RACE_SEEDS, RACE_STEPS], copy);
 	const said = raced.output.trim();
 	if (raced.code === 0) return [];
 	// Anything else is a race that ended without a verdict.
