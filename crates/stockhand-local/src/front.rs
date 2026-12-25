@@ -1,4 +1,4 @@
-//! A site in front of a cloud: how its lookups wait for each other, and for how long.
+//! A site in front of a cloud: how its lookups wait for each other, and for how long, and how its uploads pass.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -7,15 +7,17 @@ use std::time::Duration;
 
 use stockhand_core::cache::{Answer, Visit};
 use stockhand_core::lookup::{Behind, Digest, Fetch, Found, Lookup, Lookups, Next, Outcome, Ready};
+use stockhand_core::upstream::Cloud;
 use stockhand_core::{Outside, Result, lock};
 use tokio::sync::watch::{Receiver, channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::cloud::{Http, PACE};
 use crate::database::Shared;
 use crate::files::{Body, Files};
+use crate::upload::{PATIENCE, Upload};
 
 /// How long a lookup waits for the cloud. Bazel gives up after the 10 s of `--remote_timeout`.
 const LOOKUP: Duration = Duration::from_secs(8);
@@ -23,10 +25,13 @@ const LOOKUP: Duration = Duration::from_secs(8);
 const ENOUGH: u64 = LOOKUP.as_secs() * PACE;
 /// And then for its own store.
 const LAST: Duration = Duration::from_secs(1);
-/// So many questions at once, and so many files.
+/// So many questions at once, so many uploads, and so many files.
 const QUESTIONS: usize = 64;
+const UPLOADS: usize = 64;
 const FILES: usize = 32;
-/// So many fills at once have trees in memory, each at most 16 MiB at a time.
+/// How long an upload waits for its place.
+const PLACE: Duration = Duration::from_secs(30);
+/// So many fills and uploads at once have trees in memory, each at most 16 MiB at a time.
 const TREES: usize = 4;
 /// A lookup asks again if the epoch has changed under its question, or if it had joined one that was refused.
 const TRIES: usize = 3;
@@ -44,6 +49,7 @@ struct Inner {
     /// ends when it has heard.
     hearings: Mutex<HashMap<String, Receiver<bool>>>,
     asking: Arc<Semaphore>,
+    uploading: Arc<Semaphore>,
     fetching: Arc<Semaphore>,
     opening: Arc<Semaphore>,
 }
@@ -64,13 +70,14 @@ impl Front {
             files: Joins::default(),
             hearings: Mutex::default(),
             asking: places(QUESTIONS),
+            uploading: places(UPLOADS),
             fetching: places(FILES),
             opening: places(TREES),
         }))
     }
 
-    pub fn lookups(&self) -> &Lookups<Http> {
-        &self.0.lookups
+    pub fn cloud(&self) -> &Cloud<Http> {
+        &self.0.lookups.cloud
     }
 
     /// Makes the store right about a result. Says in `asked` whether it had to wait for the cloud, and whether that
@@ -142,9 +149,66 @@ impl<O: Outside + Clone + Send + Sync + 'static> Behind<Shared, Files, O> for Fr
         answer.unwrap_or_else(|_| Ok(Answer::new(404, "the cache was too slow to look")))
     }
 
-    fn stored(&self, project: &str, hash: &str) {
-        self.0.lookups.stored(project, hash);
+    async fn put_file(
+        &self,
+        visit: &mut Visit<'_, Shared, Files, O>,
+        hash: &str,
+        size: i64,
+        body: &mut Body,
+        login: &str,
+    ) -> Result<Answer<Body>> {
+        let Ok(_place) = timeout(PLACE, self.0.uploading.acquire()).await else {
+            return Ok(busy());
+        };
+        let inner = Arc::clone(&self.0);
+        let lookup = Arc::new(Lookup::new(visit, hash, login));
+        let (upload, passed, mut copied) = Upload::new(size as u64, body);
+        // In a task of its own, or giving up on it could leave an object without a row.
+        let copying = {
+            let (inner, lookup) = (Arc::clone(&inner), Arc::clone(&lookup));
+            tokio::spawn(async move {
+                if copied.begins().await {
+                    let flaw = copied.flaw();
+                    inner.lookups.keep_file(&lookup, size, Box::new(copied), &flaw).await;
+                }
+            })
+        };
+        let answer = inner.lookups.pass_file(&lookup, size as u64, passed).await;
+        upload.answered();
+        if answer.as_ref().is_ok_and(|answer| answer.status == 200) {
+            if upload.keep().await {
+                lookup.failed("the disk was too slow to keep an upload");
+            }
+            // A result that names it comes next. If the disk takes longer, the copy still goes on.
+            let _ = timeout(PATIENCE, copying).await;
+        }
+        *body = upload.rest();
+        answer
     }
+
+    async fn put_result(
+        &self,
+        visit: &mut Visit<'_, Shared, Files, O>,
+        hash: &str,
+        body: Vec<u8>,
+        login: &str,
+    ) -> Result<Answer<Body>> {
+        let Ok(_place) = timeout(PLACE, self.0.uploading.acquire()).await else {
+            return Ok(busy());
+        };
+        let lookup = Lookup::new(visit, hash, login);
+        let (answer, word) = self.0.lookups.pass_result(&lookup, &body).await?;
+        if let Some(word) = word
+            && let Ok(_room) = timeout(PATIENCE, self.0.opening.acquire()).await
+        {
+            self.0.lookups.keep_result(&lookup, &body, &word).await;
+        }
+        Ok(answer)
+    }
+}
+
+fn busy() -> Answer<Body> {
+    Answer::new(507, "too many uploads wait for the cloud")
 }
 
 impl Inner {

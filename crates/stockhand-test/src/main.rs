@@ -1,6 +1,5 @@
 //! The shipped program with a test's hands on it, as `test/worker.ts` is the Worker's. `Ask` and `Told` there say what
-//! `POST /test` takes and gives. With `CLOUD_URL` it is a site in front of that cloud, and `Question` in `test/cloud.ts`
-//! says what `POST /test/cloud` takes.
+//! `POST /test` takes and gives. With `CLOUD_URL` it is a site in front of that cloud.
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
@@ -17,7 +16,6 @@ use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
 use stockhand_core::app::{Defaults, Site, open, tick};
 use stockhand_core::identity::Gitlab;
-use stockhand_core::upstream::{Ask, Cloud, Said};
 use stockhand_core::{Blobs, Error, Outside, Result, Row, failed};
 use stockhand_local::cloud::{Door, Http};
 use stockhand_local::database::{Database, Shared, run};
@@ -26,7 +24,6 @@ use stockhand_local::front::Front;
 use stockhand_local::outside::World;
 use stockhand_local::program;
 use stockhand_local::server::{self, Answer};
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -110,17 +107,12 @@ impl Bench {
     }
 
     async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Answer {
-        let cloud = self.cloud.as_ref().filter(|_| request.uri().path() == "/test/cloud");
-        if request.uri().path() != "/test" && cloud.is_none() {
+        if request.uri().path() != "/test" {
             return server::respond(&self.site(), &self.cloud, &self.who, &self.out(), request, |_| {}).await;
         }
         let body = request.into_body().collect().await.unwrap().to_bytes();
         let ask = serde_json::from_slice(&body).unwrap();
-        let told = match cloud {
-            Some(cloud) => Ok(pass_on(&cloud.lookups().cloud, &ask, &self.out()).await),
-            None => self.tell(&ask).await,
-        };
-        match told {
+        match self.tell(&ask).await {
             Ok(told) => server::text(200, told.to_string()),
             Err(error) => server::text(500, error.0),
         }
@@ -170,38 +162,6 @@ impl Bench {
         }
         if let Some(ahead) = ask["ahead"].as_i64() {
             self.ahead.store(ahead, Relaxed);
-        }
-    }
-}
-
-/// Sends one request to the cloud, as a lookup or an upload of a site does.
-async fn pass_on(cloud: &Cloud<Http>, ask: &Json, out: &Outer) -> Json {
-    let text = |key: &str| ask[key].as_str().unwrap_or_default();
-    let upload = ask["body"].as_str().map(|body| {
-        let bytes: Body = Box::new(std::io::Cursor::new(body.to_string()));
-        (body.len() as u64, bytes)
-    });
-    let request = Ask {
-        project: "one",
-        kind: text("kind"),
-        hash: text("hash"),
-        login: text("login"),
-        upload,
-    };
-    match cloud.ask(text("who"), request, out).await {
-        Said::Away => json!({ "said": "away" }),
-        Said::Bad(reason) => json!({ "said": "bad", "words": reason }),
-        Said::Paused(status, words) => json!({ "said": "paused", "status": status, "words": words }),
-        Said::Answer(meaning, mut reply) => {
-            let mut body = vec![];
-            let read = reply.body.read_to_end(&mut body).await;
-            json!({
-                "said": format!("{meaning:?}"),
-                "status": reply.status,
-                "words": reply.words,
-                "outcome": reply.outcome,
-                "body": read.map_or_else(|error| format!("broken: {error}"), |_| String::from_utf8(body).unwrap()),
-            })
         }
     }
 }
@@ -275,11 +235,14 @@ async fn bench() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    // With arguments it is the shipped program, except that a test signs its tokens.
+    // With arguments it is the shipped program, except that a test signs its tokens, and may name its
+    // cloud.
     if std::env::args().len() > 1 {
         let keys_url = std::env::var("KEYS_URL").expect("set KEYS_URL");
+        let cloud_url = std::env::var("CLOUD_URL").ok();
         return program::main(World {
             keys_url: Some(keys_url.leak()),
+            cloud_url: cloud_url.map(|url| &*url.leak()),
         });
     }
     // The runner holds the other end. When it dies in any way, nothing may stay behind.

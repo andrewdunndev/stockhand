@@ -15,7 +15,7 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use stockhand_core::upstream::{Ask, Flaw, Reply, Upstream};
+use stockhand_core::upstream::{Ask, Failure, Flaw, Reply, Upstream};
 use stockhand_core::{Error, Result, failed, lock};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::time::{Instant, Sleep, sleep, timeout};
@@ -115,7 +115,7 @@ impl Http {
 impl Upstream for Http {
     type Body = Body;
 
-    async fn send(&self, ask: Ask<'_, Body>) -> Result<Reply<Body>> {
+    async fn send(&self, ask: Ask<'_, Body>) -> std::result::Result<Reply<Body>, Failure> {
         let Ask {
             project, kind, hash, ..
         } = ask;
@@ -126,7 +126,10 @@ impl Upstream for Http {
         if let Some(Door(value)) = &self.door {
             request = request.header("x-door", value);
         }
-        let turn = Arc::new(Mutex::new(Some((Instant::now(), HEAD))));
+        let turn = Arc::new(Mutex::new(Turn {
+            cloud: Some((Instant::now(), HEAD)),
+            client: None,
+        }));
         let request = match ask.upload {
             None => request.body(whole(vec![])),
             Some((size, body)) => {
@@ -136,13 +139,18 @@ impl Upstream for Http {
         };
         let mut sent = pin!(self.client.request(request.map_err(failed)?));
         let answer = loop {
-            let left = lock(&turn).map_or(HEAD, |(since, limit)| limit.saturating_sub(since.elapsed()));
+            let left = lock(&turn)
+                .cloud
+                .map_or(HEAD, |(since, limit)| limit.saturating_sub(since.elapsed()));
             if left.is_zero() {
-                return Err(Error("it did not answer in time".into()));
+                return Err(Failure::Cloud("it did not answer in time".into()));
             }
             // Its turn may have begun anew meanwhile.
             if let Ok(answer) = timeout(left, sent.as_mut()).await {
-                break answer.map_err(|error| Error(reasons(&error)))?;
+                break answer.map_err(|error| match lock(&turn).client.take() {
+                    Some(why) => Failure::Client(why),
+                    None => Failure::Cloud(reasons(&error)),
+                })?;
             }
         };
 
@@ -171,6 +179,10 @@ impl Upstream for Http {
             body,
             words: String::from_utf8_lossy(&words).trim_end().into(),
         })
+    }
+
+    fn whole(&self, bytes: Vec<u8>) -> Body {
+        Box::new(io::Cursor::new(bytes))
     }
 
     fn bounded(&self, body: Body, least: u64, most: u64) -> (Body, Flaw) {
@@ -240,14 +252,19 @@ fn reasons(error: &dyn StdError) -> String {
     text
 }
 
-/// Since when the cloud is to act, and how long it may take. None while the uploading client is waited for, which has a
-/// limit of its own.
-type Turn = Arc<Mutex<Option<(Instant, Duration)>>>;
+/// Whom a request waits for.
+struct Turn {
+    /// Since when the cloud is to act, and how long it may take. None while the uploading client is waited for, which has a
+    /// limit of its own.
+    cloud: Option<(Instant, Duration)>,
+    /// Why the client's bytes have ended too early.
+    client: Option<String>,
+}
 
 /// The body of an upload. It notes whose turn it is.
 struct Sending {
     body: Reading,
-    turn: Turn,
+    turn: Arc<Mutex<Turn>>,
 }
 impl hyper::body::Body for Sending {
     type Data = Bytes;
@@ -255,7 +272,12 @@ impl hyper::body::Body for Sending {
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let polled = Pin::new(&mut self.body).poll_frame(cx);
-        *lock(&self.turn) = polled.is_ready().then(|| (Instant::now(), UPLOAD));
+        let mut turn = lock(&self.turn);
+        turn.cloud = polled.is_ready().then(|| (Instant::now(), UPLOAD));
+        if let Poll::Ready(Some(Err(error))) = &polled {
+            turn.client = Some(error.to_string());
+        }
+        drop(turn);
         polled
     }
 

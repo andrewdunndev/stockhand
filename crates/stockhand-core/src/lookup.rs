@@ -26,44 +26,79 @@ const PAUSE: i64 = 60_000;
 const HELD: i64 = 7;
 const MAX_MISSES: usize = 100_000;
 
-/// Who answers lookups: the program's own store alone, or a site, which looks to its cloud first.
+/// Who answers lookups and takes uploads: the program's own store alone, as it stands here, or a site, which looks to its
+/// cloud first. `login` is the Authorization header of whoever asks, and who uploads may write.
 pub trait Behind<D: Db, B: Blobs, O: Outside> {
-    /// `login` is the Authorization header of whoever asks.
-    async fn lookup(&self, visit: &mut Visit<'_, D, B, O>, hash: &str, login: &str) -> Result<Answer<B::Body>>;
-    /// Is told of each result that a client has stored.
-    fn stored(&self, project: &str, hash: &str);
-}
-
-impl<D: Db, B: Blobs, O: Outside> Behind<D, B, O> for () {
     async fn lookup(&self, visit: &mut Visit<'_, D, B, O>, hash: &str, _login: &str) -> Result<Answer<B::Body>> {
         get_result(visit, hash).await
     }
-    fn stored(&self, _project: &str, _hash: &str) {}
+    /// May leave bytes of `body` unread.
+    async fn put_file(
+        &self,
+        visit: &mut Visit<'_, D, B, O>,
+        hash: &str,
+        size: i64,
+        body: &mut B::Body,
+        _login: &str,
+    ) -> Result<Answer<B::Body>> {
+        put_file(visit, hash, size, body).await
+    }
+    async fn put_result(
+        &self,
+        visit: &mut Visit<'_, D, B, O>,
+        hash: &str,
+        body: Vec<u8>,
+        _login: &str,
+    ) -> Result<Answer<B::Body>> {
+        put_result(visit, hash, &body).await
+    }
 }
+
+impl<D: Db, B: Blobs, O: Outside> Behind<D, B, O> for () {}
 
 impl<D: Db, B: Blobs, O: Outside, C: Behind<D, B, O>> Behind<D, B, O> for Option<C> {
     async fn lookup(&self, visit: &mut Visit<'_, D, B, O>, hash: &str, login: &str) -> Result<Answer<B::Body>> {
         match self {
             Some(cloud) => cloud.lookup(visit, hash, login).await,
-            None => get_result(visit, hash).await,
+            None => ().lookup(visit, hash, login).await,
         }
     }
-    fn stored(&self, project: &str, hash: &str) {
-        if let Some(cloud) = self {
-            cloud.stored(project, hash);
+    async fn put_file(
+        &self,
+        visit: &mut Visit<'_, D, B, O>,
+        hash: &str,
+        size: i64,
+        body: &mut B::Body,
+        login: &str,
+    ) -> Result<Answer<B::Body>> {
+        match self {
+            Some(cloud) => cloud.put_file(visit, hash, size, body, login).await,
+            None => ().put_file(visit, hash, size, body, login).await,
+        }
+    }
+    async fn put_result(
+        &self,
+        visit: &mut Visit<'_, D, B, O>,
+        hash: &str,
+        body: Vec<u8>,
+        login: &str,
+    ) -> Result<Answer<B::Body>> {
+        match self {
+            Some(cloud) => cloud.put_result(visit, hash, body, login).await,
+            None => ().put_result(visit, hash, body, login).await,
         }
     }
 }
 
-/// A lookup that can outlive its client. It has a login, so it is not for the log.
+/// A lookup or an upload that can outlive its client. It has a login, so it is not for the log.
 pub struct Lookup<D, B, O> {
-    project: Project<D, B>,
-    hash: String,
+    pub(crate) project: Project<D, B>,
+    pub(crate) hash: String,
     login: String,
-    who: String,
+    pub(crate) who: String,
     max_requests_day: Option<i64>,
     max_rows_day: Option<i64>,
-    out: O,
+    pub(crate) out: O,
 }
 
 impl<D: Clone, B: Clone, O: Clone> Lookup<D, B, O> {
@@ -94,7 +129,7 @@ impl<D, B, O> Lookup<D, B, O> {
         }
     }
 
-    fn ask<'a, S>(&'a self, kind: &'a str, hash: &'a str) -> Ask<'a, S> {
+    pub(crate) fn ask<'a, S>(&'a self, kind: &'a str, hash: &'a str) -> Ask<'a, S> {
         Ask {
             project: &self.project.name,
             kind,
@@ -163,14 +198,15 @@ pub struct New {
     named: Read,
     word: Word,
 }
-struct Word {
-    /// The day on which the question was sent, so that midnight cannot stretch it.
-    day: i64,
-    epoch: String,
+/// Under which epoch and on which day it was given, and whose the result is there.
+pub struct Word {
+    /// The day on which the question or the upload was sent, so that midnight cannot stretch it.
+    pub(crate) day: i64,
+    pub(crate) epoch: String,
     /// How often the epoch had changed before that.
-    changes: i64,
-    writer: String,
-    confirmed: String,
+    pub(crate) changes: i64,
+    pub(crate) writer: String,
+    pub(crate) confirmed: String,
 }
 
 /// What a fill needs of the shell.
@@ -246,8 +282,8 @@ impl<U: Upstream> Lookups<U> {
         }
     }
 
-    /// A client has stored this result, so it is no longer missing.
-    pub fn stored(&self, project: &str, hash: &str) {
+    /// The cloud has taken this result from a client, so it is no longer missing.
+    pub(crate) fn stored(&self, project: &str, hash: &str) {
         let key = (project.into(), hash.into());
         let mut known = lock(&self.known);
         known.misses.remove(&key);
@@ -365,7 +401,7 @@ impl<U: Upstream> Lookups<U> {
         let (meaning, reply) = match self.cloud.ask(&p.who, lookup.ask("ac", hash), out).await {
             Said::Answer(meaning, reply) => (meaning, reply),
             Said::Paused(status, words) => return done(refused(status, words)),
-            Said::Away | Said::Bad(_) => {
+            Said::Away | Said::Bad(_) | Said::Broken(_) => {
                 heard(false);
                 return done(Outcome::Unsure);
             }
@@ -418,13 +454,7 @@ impl<U: Upstream> Lookups<U> {
             writer: reply.writer,
             confirmed: reply.confirmed,
         };
-        // Another body takes the place of this one, which must not be served any more.
-        let other = Stmt::new(sql!("DELETE FROM results WHERE hash = ?1 AND body <> ?2"));
-        let confirm = [word.note(hash, &body), other.bind(hash.as_str()).bind(body.as_slice())];
-        let confirmed = batch(&project.db, confirm).await?;
-        count_rows(&p, &confirmed).await;
-        let [noted, _] = confirmed;
-        if noted.changes != 0 {
+        if word.confirm(&p, hash, &body).await? {
             return done(Outcome::Settled);
         }
         Ok(Found::New(New { body, named, word }))
@@ -433,7 +463,13 @@ impl<U: Upstream> Lookups<U> {
     /// Takes over the epoch of an answer, unless it has changed since its request began: `changes` is from before that.
     /// Returns whether the answer counts: it has the epoch that the site knows now. After more than one change that says
     /// nothing, since an old epoch comes back when a member is no longer removed.
-    async fn hear<D: Db, B, O>(&self, p: &Visit<'_, D, B, O>, epoch: &str, changes: i64, began: i64) -> Result<bool> {
+    pub(crate) async fn hear<D: Db, B, O>(
+        &self,
+        p: &Visit<'_, D, B, O>,
+        epoch: &str,
+        changes: i64,
+        began: i64,
+    ) -> Result<bool> {
         let [_, after] = batch(
             &p.project.db,
             [
@@ -599,7 +635,9 @@ impl<U: Upstream> Lookups<U> {
             Said::Answer(_, Reply { status, words, .. }) | Said::Paused(status, words) => {
                 return Ok(refused(status, words));
             }
-            Said::Bad(why) => return Ok(lookup.failed(&format!("the cloud did not give {what}: {why}"))),
+            Said::Bad(why) | Said::Broken(why) => {
+                return Ok(lookup.failed(&format!("the cloud did not give {what}: {why}")));
+            }
             Said::Away => return Ok(Outcome::Unsure),
         };
         let (mut body, flaw) = self.cloud.bounded(body, *size, *size);
@@ -621,12 +659,12 @@ impl<U: Upstream> Lookups<U> {
 
     /// What came was not what the cloud had promised.
     fn broken<D, B, O: Outside>(&self, lookup: &Lookup<D, B, O>, what: &str, why: &str) -> Outcome {
-        self.cloud.broken(&lookup.out);
+        self.cloud.broken(why, &lookup.out);
         lookup.failed(&format!("the cloud did not give {what} as it must be: {why}"))
     }
 
     /// The store takes nothing now, so for a while nothing is fetched for it.
-    fn close<D, B, O: Outside>(&self, lookup: &Lookup<D, B, O>) {
+    pub(crate) fn close<D, B, O: Outside>(&self, lookup: &Lookup<D, B, O>) {
         let (name, now) = (lookup.project.name.clone(), lookup.out.now());
         lock(&self.known).closed.insert(name, now);
     }
@@ -636,7 +674,8 @@ impl<U: Upstream> Lookups<U> {
 }
 
 impl<D, B, O: Outside> Lookup<D, B, O> {
-    fn failed(&self, error: &str) -> Outcome {
+    /// Logs why the store lacks something that the cloud has.
+    pub fn failed(&self, error: &str) -> Outcome {
         let line = json!({ "project": self.project.name, "kind": "fill", "hash": self.hash, "error": error });
         self.out.log(true, &line.to_string());
         Outcome::Unsure
@@ -644,8 +683,22 @@ impl<D, B, O: Outside> Lookup<D, B, O> {
 }
 
 impl Word {
+    /// Writes it down if the site holds this very body, and says whether it does. Another body must not be served any more.
+    pub(crate) async fn confirm<D: Db, B, O: Outside>(
+        &self,
+        p: &Visit<'_, D, B, O>,
+        hash: &str,
+        body: &[u8],
+    ) -> Result<bool> {
+        let other = Stmt::new(sql!("DELETE FROM results WHERE hash = ?1 AND body <> ?2"));
+        let confirmed = batch(&p.project.db, [self.note(hash, body), other.bind(hash).bind(body)]).await?;
+        count_rows(p, &confirmed).await;
+        let [noted, _] = confirmed;
+        Ok(noted.changes != 0)
+    }
+
     /// Writes it down for the result with this body. As in `hear`, it does not count after more than one change.
-    fn note(&self, hash: &str, body: &[u8]) -> Stmt {
+    pub(crate) fn note(&self, hash: &str, body: &[u8]) -> Stmt {
         Stmt::new(sql!(
             "UPDATE results SET asked = ?3, epoch = (SELECT iif(changes <= ?7 + 1, ?4, '') FROM cloud), writer = ?5,
             confirmed = ?6 WHERE hash = ?1 AND body = ?2"

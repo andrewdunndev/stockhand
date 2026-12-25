@@ -4,7 +4,7 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::cache::{
     Answer, Body, Counts, MAX_RESULT, Project, SAMPLE, Visit, condition, count, epoch, get_file, is_spent, long_result,
-    maintain, put_file, put_result, wants_room,
+    maintain, wants_room,
 };
 use crate::config::{self, Config};
 use crate::identity::{Access, Gitlab, Identify};
@@ -278,13 +278,7 @@ async fn route<D: Db, B: Blobs, O: Outside>(
         Some(hash) if get && kind == "cas" => get_file(&mut visit, hash).await,
         Some(hash) if get => cloud.lookup(&mut visit, hash, head.login.unwrap_or_default()).await,
         Some(_) if identity.access != Access::Write => Ok(Answer::new(403, "this token may only read")),
-        Some(hash) => {
-            let answer = upload(head, body, &mut visit, kind, hash, line).await;
-            if kind == "ac" && answer.as_ref().is_ok_and(|answer| answer.status == 200) {
-                cloud.stored(name, hash);
-            }
-            answer
-        }
+        Some(hash) => upload(cloud, head, body, &mut visit, kind, hash, line).await,
     };
     // Only for a valid identity, or a stranger could use up the project's month.
     if sampled {
@@ -308,6 +302,7 @@ async fn route<D: Db, B: Blobs, O: Outside>(
 }
 
 async fn upload<D: Db, B: Blobs, O: Outside>(
+    cloud: &impl Behind<D, B, O>,
     head: &Head<'_>,
     body: &mut B::Body,
     visit: &mut Visit<'_, D, B, O>,
@@ -319,14 +314,15 @@ async fn upload<D: Db, B: Blobs, O: Outside>(
         return Ok(Answer::new(411, "send a Content-Length"));
     };
     line.insert("bytes".into(), size.into());
+    let login = head.login.unwrap_or_default();
     if kind == "cas" {
-        return put_file(visit, hash, size, body).await;
+        return cloud.put_file(visit, hash, size, body, login).await;
     }
     if size > MAX_RESULT {
         return Ok(long_result());
     }
     let result = visit.project.bucket.read(body).await?;
-    put_result(visit, hash, &result).await
+    cloud.put_result(visit, hash, result, login).await
 }
 
 /// Red without a project, and when a project's timer has not finished a run for 3 hours. Says nothing about which.

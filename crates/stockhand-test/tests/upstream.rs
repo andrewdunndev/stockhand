@@ -2,8 +2,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use stockhand_core::upstream::{Ask, Cloud, Flaw, Meaning, Reply, Said, Upstream, meaning};
-use stockhand_core::{Error, Outside, Result};
+use stockhand_core::upstream::{Ask, Cloud, Failure, Flaw, Meaning, Reply, Said, Upstream, meaning};
+use stockhand_core::{Outside, Result};
 use stockhand_local::cloud::Door;
 
 fn reply(status: u16, epoch: bool) -> Reply<()> {
@@ -83,12 +83,13 @@ impl Outside for Clock {
 struct Always(Rc<Cell<u16>>);
 impl Upstream for Always {
     type Body = ();
-    async fn send(&self, _ask: Ask<'_, ()>) -> Result<Reply<()>> {
+    async fn send(&self, _ask: Ask<'_, ()>) -> std::result::Result<Reply<()>, Failure> {
         match self.0.get() {
-            0 => Err(Error("gone".into())),
+            0 => Err(Failure::Cloud("gone".into())),
             status => Ok(reply(status, true)),
         }
     }
+    fn whole(&self, _bytes: Vec<u8>) {}
     fn bounded(&self, _body: (), _least: u64, _most: u64) -> ((), Flaw) {
         unreachable!("no body is read")
     }
@@ -119,6 +120,7 @@ impl Site {
         match self.cloud.ask("ann", ask, &self.clock).await {
             Said::Answer(..) => "answer",
             Said::Bad(_) => "bad",
+            Said::Broken(_) => "broken",
             Said::Away => "away",
             Said::Paused(..) => "paused",
         }
@@ -170,6 +172,152 @@ fn does_not_stay_away_when_the_clock_goes_back() {
         site.wait(-600);
         assert_eq!(site.look().await, "answer");
         assert_eq!(site.look().await, "answer");
+    });
+}
+
+mod the_copy_of_an_upload {
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    use stockhand_local::files::Body;
+    use stockhand_local::upload::{Copied, Upload};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::time::{Instant, sleep, timeout};
+
+    /// Time leaps on whenever all wait.
+    fn run(test: impl Future<Output = ()>) {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().start_paused(true).build().unwrap();
+        // Whoever waits for ever is late.
+        runtime.block_on(async { timeout(Duration::from_secs(100_000), test).await.unwrap() });
+    }
+    fn begin(bytes: &[u8]) -> (Upload, Body, Copied) {
+        Upload::new(bytes.len() as u64, &mut (Box::new(Cursor::new(bytes.to_vec())) as Body))
+    }
+    async fn all(mut body: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![];
+        body.read_to_end(&mut bytes).await.map(|_| bytes)
+    }
+
+    #[test]
+    fn ends_only_when_the_cloud_has_all_of_it() {
+        run(async {
+            for has in [true, false] {
+                let (upload, passed, copied) = begin(b"a file");
+                let flaw = copied.flaw();
+                let copy = tokio::spawn(all(copied));
+                assert_eq!(all(passed).await.unwrap(), b"a file");
+                sleep(Duration::from_secs(1000)).await;
+                assert!(!copy.is_finished());
+                upload.answered();
+                if has {
+                    assert!(!upload.keep().await);
+                    assert_eq!(copy.await.unwrap().unwrap(), b"a file");
+                } else {
+                    drop(upload);
+                    assert!(copy.await.unwrap().is_err());
+                }
+                assert_eq!(flaw.take().is_some(), !has);
+            }
+        });
+    }
+
+    #[test]
+    fn holds_up_the_upload_for_5_seconds_in_all_and_little_memory() {
+        run(async {
+            let bytes = vec![1; 10_000_000];
+            let (upload, passed, mut copied) = begin(&bytes);
+            let start = Instant::now();
+            let slow = tokio::spawn(async move {
+                // It takes a piece every 2 seconds.
+                let (mut piece, mut taken) = (vec![0; 1 << 20], 0);
+                while let Ok(length @ 1..) = copied.read(&mut piece).await {
+                    taken += length;
+                    sleep(Duration::from_secs(2)).await;
+                }
+                taken
+            });
+            assert_eq!(all(passed).await.unwrap().len(), bytes.len());
+            assert_eq!(start.elapsed().as_secs(), 5);
+            upload.answered();
+            assert!(upload.keep().await, "it says that the disk was too slow");
+            assert!(slow.await.unwrap() < 1_000_000);
+        });
+    }
+
+    #[test]
+    fn gets_what_the_cloud_did_not_read() {
+        run(async {
+            let bytes: Vec<u8> = (0..1_000_000).map(|i| i as u8).collect();
+            let (upload, mut passed, copied) = begin(&bytes);
+            let copy = tokio::spawn(all(copied));
+            passed.read_exact(&mut [0; 1000]).await.unwrap();
+            upload.answered();
+            assert!(passed.read(&mut [0; 1000]).await.is_err(), "the cloud gets no more");
+            assert!(!upload.keep().await);
+            assert!(copy.await.unwrap().unwrap() == bytes);
+        });
+    }
+
+    #[test]
+    fn ends_with_a_client_that_goes_or_that_the_cloud_refused() {
+        run(async {
+            for refused in [true, false] {
+                let (mut client, server) = duplex(100);
+                let (upload, passed, copied) = Upload::new(1000, &mut (Box::new(server) as Body));
+                let copy = tokio::spawn(all(copied));
+                let sending = tokio::spawn(all(passed));
+                client.write_all(b"some").await.unwrap();
+                tokio::task::yield_now().await;
+                upload.answered();
+                assert!(sending.await.unwrap().is_err(), "whoever waits for bytes is woken");
+                if refused {
+                    assert!(
+                        timeout(Duration::from_secs(1), async {
+                            // The client is not finished, so its other bytes must go somewhere.
+                            let mut rest = upload.rest();
+                            client.write_all(b"more").await.unwrap();
+                            rest.read_exact(&mut [0; 4]).await.unwrap();
+                        })
+                        .await
+                        .is_ok()
+                    );
+                } else {
+                    drop(client);
+                    assert!(!upload.keep().await);
+                }
+                assert!(copy.await.unwrap().is_err());
+            }
+        });
+    }
+}
+
+#[test]
+fn an_upload_that_its_client_breaks_off_is_not_counted() {
+    struct Broken;
+    impl Upstream for Broken {
+        type Body = ();
+        async fn send(&self, _ask: Ask<'_, ()>) -> std::result::Result<Reply<()>, Failure> {
+            Err(Failure::Client("gone".into()))
+        }
+        fn whole(&self, _bytes: Vec<u8>) {}
+        fn bounded(&self, _body: (), _least: u64, _most: u64) -> ((), Flaw) {
+            unreachable!("no body is read")
+        }
+    }
+    run(async {
+        let (cloud, clock) = (Cloud::new(Broken), Clock(Cell::new(1_000_000)));
+        for _ in 0..4 {
+            let ask = Ask {
+                project: "one",
+                kind: "cas",
+                hash: "",
+                login: "Basic x",
+                upload: Some((1, ())),
+            };
+            assert!(matches!(cloud.ask("ci", ask, &clock).await, Said::Broken(_)));
+        }
+        assert!(!cloud.is_away(&clock) && cloud.counts().is_empty());
     });
 }
 

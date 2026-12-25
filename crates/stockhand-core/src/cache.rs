@@ -105,6 +105,8 @@ impl<S> Answer<S> {
 
 const SMALL: i64 = 16 * 1024; // up to here a file lives in its row
 const DIFFERS: &str = "!"; // stands in `confirmed` once a member sent another result
+/// `from` of an answer that the cloud gave.
+pub(crate) const CLOUD: &str = "cloud";
 pub(crate) const SAMPLE: i64 = 1000; // what one counted request or row stands for
 pub(crate) const MAX_FILES: usize = 10_000;
 const MIB: i64 = 1024 * 1024;
@@ -228,9 +230,9 @@ pub(crate) fn is_spent<S>(answer: &Answer<S>) -> bool {
 
 /// Whether an hourly run might make the room that it asks for.
 pub(crate) fn wants_room<S>(answer: &Answer<S>) -> bool {
-    [full::<S>(), no_room(), closed()]
-        .iter()
-        .any(|one| one.outcome == answer.outcome)
+    let mut all = [full::<S>(), no_room(), closed()].into_iter();
+    // The cloud's store may be full too, and says so in the same words.
+    answer.from != Some(CLOUD) && all.any(|one| one.outcome == answer.outcome)
 }
 
 /// Why a batch stored nothing, from the state it read itself: a later look may find another.

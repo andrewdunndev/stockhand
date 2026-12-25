@@ -15,6 +15,8 @@ use uuid::Uuid;
 pub struct World {
     /// Where to look for GitLab's keys instead. Only a test has such a place, and no setting names one.
     pub keys_url: Option<&'static str>,
+    /// And where a site finds its cloud, in place of `https://<host>`.
+    pub cloud_url: Option<&'static str>,
 }
 
 impl Outside for World {
