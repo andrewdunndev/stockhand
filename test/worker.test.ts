@@ -53,7 +53,7 @@ describe("routes", () => {
 		const failed = await fetch(`${half.base}/my-app/${PATH}`, { headers });
 		expect([failed.status, await failed.text()]).toEqual([
 			503,
-			"the cache failed on this request, the reason is in the Worker's log\n",
+			"the cache failed on this request, the reason is in the cache's log\n",
 		]);
 		// One is from /healthz, which was asked whether the program runs.
 		const reason = expect.stringContaining("BUCKET_MY_APP");

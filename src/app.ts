@@ -84,7 +84,7 @@ async function respond(request: Request, env: Env, identify: Identify, random: (
 		answer = await route(request, env, identify, random, sampled, line, headers);
 	} catch (error) {
 		line.error = String(error);
-		answer = { status: 503, outcome: "the cache failed on this request, the reason is in the Worker's log" };
+		answer = { status: 503, outcome: "the cache failed on this request, the reason is in the cache's log" };
 	}
 	const { body, ...rest } = answer;
 	// What a flood is made of: strangers, and a project over its requests. A line for each would cost more than the refusal.

@@ -98,7 +98,7 @@ describe("routes", () => {
 
 	it.each<[string, unknown, string]>([
 		["PROJECT_MY_APP", { max_byte: 1 }, "removed, not max_byte"],
-		["PROJECT_MY_APP", { max_rows: "5" }, "PROJECT_MY_APP: max_rows must be a whole number"],
+		["PROJECT_MY_APP", { max_rows: "5" }, "max_rows must be a whole number"],
 		["PROJECT_MY_APP", { readers: {} }, "readers must be a list"],
 		["PROJECT_MY_APP", { readers: [{ name: "ann", max_request_day: 1 }] }, "max_requests_day, not max_request_day"],
 		[
