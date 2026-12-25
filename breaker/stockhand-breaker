@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Blocks the cache for everyone when too many requests reach the Worker. See docs/operations.md.
+set -euo pipefail
+export TZ=UTC LC_ALL=C
+
+config=${CONFIG:-/etc/stockhand-breaker/env}
+# shellcheck source=breaker/env.example
+. "$config"
+: "${ACCOUNT_ID:?}" "${LIST_ID:?}" "${SCRIPT_NAME:?}" "${MAX_5_MINUTES:?}" "${MAX_MONTH:?}"
+state=${STATE_DIRECTORY:-/var/lib/stockhand-breaker}
+mark=$state/tripped
+failures=$state/failures
+run_seconds=${RUN_SECONDS:-45}
+lists=/accounts/$ACCOUNT_ID/rules/lists
+token=$(<"${CREDENTIALS_DIRECTORY:-${config%/*}}/token")
+
+# Cloudflare's own words may go through here, so take the token out of them.
+log() { printf '%s\n' "${1//"$token"/(token)}" >&2; }
+die() { log "$1"; exit 1; }
+
+[[ $token =~ ^[A-Za-z0-9_-]+$ ]] || { token=""; die "the token file must hold the token and nothing else"; }
+[[ $MAX_5_MINUTES =~ ^[1-9][0-9]{0,17}$ && $MAX_MONTH =~ ^[1-9][0-9]{0,17}$ ]] || die "both bounds must be whole numbers above 0"
+
+# A list takes no range wider than a /8 of IPv4 and a /12 of IPv6. 2000::/3 is all public IPv6.
+everyone=$({ printf '%d.0.0.0/8\n' {1..223} && printf '%x::/12\n' {8192..16383..16}; } | jq -Rnc '[inputs | {ip: .}]')
+total=$(jq length <<<"$everyone")
+
+# api METHOD PATH [BODY] prints the answer. An answer that names an error is a failure, whatever its status.
+api() {
+	local left=$((run_seconds - SECONDS)) answer="" body=()
+	((left > 0)) || { log "$1 $2: no time left in this run"; return 1; }
+	[[ -z ${3-} ]] || body=(--data-binary "$3")
+	# The header comes from a pipe, since ps shows arguments to everyone.
+	if answer=$(curl -sS --fail-with-body --max-time "$((left < 10 ? left : 10))" -X "$1" "${body[@]}" \
+		-H @<(printf 'Authorization: Bearer %s\n' "$token") -H 'Content-Type: application/json' "${API:-https://api.cloudflare.com/client/v4}$2") &&
+		[[ $(jq -r '((.errors // []) | length) == 0 and .success != false' <<<"$answer" 2>&1) == true ]]; then
+		printf '%s' "$answer"
+		return
+	fi
+	log "$1 $2 failed: $(jq -r '[.errors[]?.message] | join("; ")' <<<"$answer" 2>&1 || true)"
+	return 1
+}
+
+# Sets recent and month. The month is asked for in weeks, since Cloudflare limits the time one query may span.
+counts() {
+	local now day start weeks query answer numbers
+	now=$(date +%s) || return 1
+	printf -v day '%(%d)T' "$now"
+	start=$((now - now % 86400 - (10#$day - 1) * 86400))
+	weeks=$(((now - start) / 604800))
+	query=$(jq -nc --arg account "$ACCOUNT_ID" --arg script "$SCRIPT_NAME" \
+		--argjson now "$now" --argjson start "$start" --argjson weeks "$weeks" '
+		def part($name; $from; $to): "\($name): workersInvocationsAdaptive(limit: 100, filter: {scriptName: \($script | tojson), datetime_geq: \($from | todate | tojson), datetime_lt: \($to | todate | tojson)}) {sum {requests}}";
+		[part("recent"; $now - 300; $now + 1),
+			(range($weeks + 1) | part("week\(.)"; $start + . * 604800; [$start + (. + 1) * 604800, $now + 1] | min))]
+		| {query: "{viewer {accounts(filter: {accountTag: \($account | tojson)}) {\(join(" "))}}}"}') || return 1
+	answer=$(api POST /graphql "$query") || return 1
+	# No traffic is an empty array. Anything else without a number is a failed read, never 0.
+	numbers=$(jq -r --argjson weeks "$weeks" '
+		def requests: if type == "array" and all(.[]; .sum.requests | type == "number")
+			then map(.sum.requests) | add // 0 else error("a count is missing") end;
+		.data.viewer.accounts | if type == "array" and length == 1 then .[0] else error("the account is missing") end
+		| "\(.recent | requests) \([.["week\(range($weeks + 1))"] | requests] | add)"' <<<"$answer" 2>&1) || true
+	[[ $numbers =~ ^([0-9]{1,18})\ ([0-9]{1,18})$ ]] || { log "no usable counts: ${numbers:0:200}"; return 1; }
+	recent=${BASH_REMATCH[1]} month=${BASH_REMATCH[2]}
+}
+
+counted() { echo "$recent requests in 5 minutes (bound $MAX_5_MINUTES), $month this month (bound $MAX_MONTH)"; }
+passed() { ((recent > MAX_5_MINUTES || month > MAX_MONTH)); }
+
+# Prints how many entries the list has.
+entries() {
+	local answer page cursor="" count=0
+	while :; do
+		answer=$(api GET "$lists/$LIST_ID/items?per_page=500${cursor:+&cursor=$cursor}") || return 1
+		page=$(jq -r 'if has("result") then "\(.result // [] | length) \(.result_info.cursors.after // "" | @uri)" else error("no result") end' <<<"$answer" 2>&1) || true
+		[[ $page =~ ^([0-9]+)\ ([^ ]*)$ ]] || { log "the list cannot be read: ${page:0:200}"; return 1; }
+		count=$((count + BASH_REMATCH[1])) cursor=${BASH_REMATCH[2]}
+		[[ -n $cursor ]] || break
+	done
+	echo "$count"
+}
+
+# Replaces the whole list, and waits until Cloudflare says that it is done.
+replace() {
+	local answer operation status
+	answer=$(api PUT "$lists/$LIST_ID/items" "$1") || return 1
+	operation=$(jq -r '.result.operation_id // "" | @uri' <<<"$answer") || return 1
+	[[ -n $operation ]] || { log "Cloudflare named no operation"; return 1; }
+	while :; do
+		answer=$(api GET "$lists/bulk_operations/$operation") || return 1
+		status=$(jq -r '"\(.result.status) \(.result.error // "")"' <<<"$answer") || return 1
+		case $status in
+		"completed "*) return 0 ;;
+		"pending "* | "running "*) sleep 1 ;;
+		*) log "the list was not changed: ${status:0:200}"; return 1 ;;
+		esac
+	done
+}
+
+run() {
+	local reason="" have="" failed=0
+	[[ -d $state ]] || die "there is no directory $state"
+	if [[ ! -e $mark ]]; then
+		if counts; then
+			counted
+			if passed; then reason=$(counted); else have=$(entries) || have=""; fi
+		fi
+		if [[ -n $have ]]; then
+			rm -f "$failures"
+			[[ $have != 0 ]] || return 0
+			die "the list has $have entries, but nothing tripped here. If no other host did it, run: $0 open"
+		fi
+		if [[ -z $reason ]]; then
+			[[ ! -e $failures ]] || failed=$(<"$failures")
+			[[ $failed =~ ^[0-9]$ ]] || failed=0
+			failed=$((failed + 1))
+			echo "$failed" >"$failures"
+			log "failed read $failed of 5"
+			((failed >= 5)) || return 0
+			reason="5 failed reads in a row"
+		fi
+		log "TRIPPED: $reason"
+		# Without a mark the block still helps, and the next runs find a list that is not empty.
+		printf '%(%FT%TZ)T %s\n' -1 "$reason" >"$mark" || log "the mark cannot be written"
+	fi
+	if have=$(entries) && [[ $have == "$total" ]]; then
+		die "the cache is blocked, until a person runs: $0 open"
+	fi
+	replace "$everyone" || die "the cache is NOT blocked yet, the next run tries again"
+	die "the cache is now blocked, until a person runs: $0 open"
+}
+
+open() {
+	[[ -d $state && -w $state ]] || die "$state must be writable, run this as root"
+	replace "[]" || die "the list was not emptied, so the mark stays. Run this again"
+	rm -f "$mark" "$failures"
+	echo "open. A bound that is still passed trips again with the next run"
+	if counts; then
+		counted
+		passed && die "a bound is still passed: raise it in $config now, or wait until the count is below it"
+	fi
+	return 0
+}
+
+check() {
+	local have
+	[[ ! -e $mark ]] || echo "tripped: $(<"$mark")"
+	counts || die "the counts cannot be read"
+	counted
+	((month > 0)) || echo "no requests this month: is SCRIPT_NAME right? A wrong name looks the same"
+	have=$(entries) || die "the list cannot be read"
+	echo "the list has $have entries: 0 is open, $total is blocked"
+}
+
+case ${1-} in
+run | open | check) "$1" ;;
+*) die "usage: $0 run | open | check" ;;
+esac

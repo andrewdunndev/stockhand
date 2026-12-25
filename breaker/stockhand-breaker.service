@@ -1,0 +1,34 @@
+# As a user unit: leave out DynamicUser, CapabilityBoundingSet and the Protect and Private lines, put `%h/.config`
+# for `/etc`, and set CONFIG here and STATE_DIRECTORY in the file env.
+[Unit]
+Description=Block the build cache when too many requests reach it
+Documentation=https://gitlab.com/dunn.dev/stockhand/-/blob/main/docs/operations.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/stockhand-breaker run
+TimeoutStartSec=55
+LoadCredential=token:/etc/stockhand-breaker/token
+StateDirectory=stockhand-breaker
+DynamicUser=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
