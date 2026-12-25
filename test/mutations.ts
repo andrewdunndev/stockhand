@@ -615,7 +615,7 @@ export const lookupProbes: Record<string, Edit[]> = {
 	"its own disk counts as a bad cloud": [
 		[
 			"        let answer = put?;\n",
-			"        let answer = match put {\n Ok(answer) => answer,\n Err(_) => {\n for _ in 0..3 {\n self.cloud.broken(p.out);\n }\n return Ok(Outcome::Unsure);\n }\n };\n",
+			'        let answer = match put {\n Ok(answer) => answer,\n Err(_) => {\n for _ in 0..3 {\n self.cloud.broken("the disk", p.out);\n }\n return Ok(Outcome::Unsure);\n }\n };\n',
 		],
 	],
 };
