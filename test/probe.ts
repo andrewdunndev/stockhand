@@ -45,7 +45,17 @@ async function vitest(project: string, change: (copy: string) => void, ...args: 
 	const report = join(copy, "report.json");
 	const { code, output } = await run(
 		"node_modules/.bin/vitest",
-		["run", "--project", project, "--bail=1", "--maxWorkers=1", "--reporter=json", `--outputFile=${report}`, ...args],
+		[
+			"run",
+			"--project",
+			project,
+			"--bail=1",
+			"--maxWorkers=1",
+			"--fsModuleCache=false",
+			"--reporter=json",
+			`--outputFile=${report}`,
+			...args,
+		],
 		copy,
 	);
 	const failed = (JSON.parse(readFileSync(report, "utf8")) as Report).testResults
