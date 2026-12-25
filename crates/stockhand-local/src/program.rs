@@ -198,7 +198,7 @@ async fn bind(key: &str, address: SocketAddr) -> Result<TcpListener> {
 impl Program {
     async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Answer {
         let method = request.method().clone();
-        respond(&self.site, &self.who, &self.world, request, |served| {
+        respond(&self.site, &(), &self.who, &self.world, request, |served| {
             self.metrics.count(method.as_str(), served);
             if served.wants_room {
                 self.room.notify_one();

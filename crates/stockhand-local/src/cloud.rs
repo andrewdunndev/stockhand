@@ -1,5 +1,5 @@
 use std::error::Error as StdError;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -14,10 +14,10 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use stockhand_core::upstream::{Ask, Reply, Upstream};
+use stockhand_core::upstream::{Ask, Flaw, Reply, Upstream};
 use stockhand_core::{Error, Result, failed, lock};
-use tokio::io::AsyncReadExt;
-use tokio::time::{Instant, timeout};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::time::{Instant, Sleep, sleep, timeout};
 
 use crate::files::Body;
 use crate::outside::cryptography;
@@ -25,7 +25,7 @@ use crate::server::{Reading, patient, whole};
 
 /// For the head of an answer, the connection included.
 const HEAD: Duration = Duration::from_secs(5);
-/// For the next piece of an answer's body.
+/// For the next piece of an answer's body, and for all of a refusal's text.
 const PIECE: Duration = Duration::from_secs(10);
 /// For the cloud to take the next piece of an upload, and after the last one for its answer. What was sent may still
 /// be on a slow line, and the Worker answers only when all of it is stored.
@@ -34,6 +34,10 @@ const UPLOAD: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(30);
 /// What is read of a refusal's text.
 const WORDS: u64 = 4096;
+/// For all bytes of an answer: so many seconds, and one more for each `PACE` bytes. A cloud that trickles must not hold
+/// a place for ever.
+const WHOLE: u64 = 60;
+const PACE: u64 = 32 * 1024;
 const AGENT: &str = concat!("stockhand/", env!("CARGO_PKG_VERSION"));
 
 /// The secret value of the `x-door` header, for a rule in front of the cloud. Its `Debug` text does not show it.
@@ -143,7 +147,10 @@ impl Upstream for Http {
         let mut body = patient(body, PIECE);
         let mut words = vec![];
         if status != 200 {
-            let read = (&mut body).take(WORDS).read_to_end(&mut words).await;
+            let mut some = (&mut body).take(WORDS);
+            // One that trickles must not take for ever.
+            let read = timeout(PIECE, some.read_to_end(&mut words)).await;
+            let read = read.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()));
             read.map_err(|error| Error(format!("its answer {status} broke off: {error}")))?;
         }
         Ok(Reply {
@@ -156,6 +163,59 @@ impl Upstream for Http {
             body,
             words: String::from_utf8_lossy(&words).trim_end().into(),
         })
+    }
+
+    fn bounded(&self, body: Body, least: u64, most: u64) -> (Body, Flaw) {
+        let flaw = Flaw::default();
+        let end = Box::pin(sleep(Duration::from_secs(WHOLE + most / PACE)));
+        let bounded = Bounded {
+            body,
+            count: 0,
+            least,
+            most,
+            end,
+            flaw: flaw.clone(),
+        };
+        (Box::new(bounded), flaw)
+    }
+}
+
+/// The bytes of an answer. It fails if they are not as many as they must be.
+struct Bounded {
+    body: Body,
+    /// What has come.
+    count: u64,
+    least: u64,
+    most: u64,
+    end: Pin<Box<Sleep>>,
+    flaw: Flaw,
+}
+impl AsyncRead for Bounded {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let wrong = match Pin::new(&mut self.body).poll_read(cx, buffer) {
+            // Only here, or a slow disk would count as a slow cloud.
+            Poll::Pending => match self.end.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => "the bytes came too slowly".into(),
+            },
+            Poll::Ready(Err(error)) => format!("the bytes broke off: {error}"),
+            Poll::Ready(Ok(())) => {
+                let length = (buffer.filled().len() - before) as u64;
+                self.count += length;
+                if self.count > self.most {
+                    format!("more than {} bytes", self.most)
+                } else if length == 0 && self.count < self.least {
+                    format!("{} bytes and not {}", self.count, self.least)
+                } else {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        };
+        // A read that fails gives no bytes.
+        buffer.set_filled(before);
+        self.flaw.note(wrong.clone());
+        Poll::Ready(Err(io::Error::other(wrong)))
     }
 }
 

@@ -18,6 +18,7 @@ use stockhand_core::Outside;
 use stockhand_core::app::{Head, Served, Site, serve};
 use stockhand_core::cache::Body as Content;
 use stockhand_core::identity::Identify;
+use stockhand_core::lookup::Behind;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, copy, sink};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -110,10 +111,11 @@ pub async fn listen<F>(
 }
 
 /// Lets the core answer one request. `look` sees the answer first.
-pub async fn respond(
+pub async fn respond<O: Outside>(
     site: &Site<Shared, Files>,
+    cloud: &impl Behind<Shared, Files, O>,
     who: &impl Identify,
-    out: &impl Outside,
+    out: &O,
     request: Request<Incoming>,
     look: impl FnOnce(&Served<Body>),
 ) -> Answer {
@@ -132,7 +134,7 @@ pub async fn respond(
         length: length.as_deref(),
     };
     let mut body = patient(incoming, PIECE);
-    let served = serve(site, head, &mut body, who, out).await;
+    let served = serve(site, cloud, head, &mut body, who, out).await;
     look(&served);
     // An error only means that the client has gone.
     let _ = copy(&mut body.take(UNWANTED), &mut sink()).await;

@@ -22,6 +22,7 @@ use stockhand_core::{Blobs, Error, Outside, Result, Row, failed};
 use stockhand_local::cloud::{Door, Http};
 use stockhand_local::database::{Database, Shared, run};
 use stockhand_local::files::{Body, Files};
+use stockhand_local::front::Front;
 use stockhand_local::outside::World;
 use stockhand_local::program;
 use stockhand_local::server::{self, Answer};
@@ -52,7 +53,7 @@ struct Bench {
     ahead: Arc<AtomicI64>,
     keys_url: String,
     who: Gitlab<Outer>,
-    cloud: Option<Cloud<Http>>,
+    cloud: Option<Front>,
 }
 
 /// The world with the plan's clock and chance, and with a stand-in for GitLab.
@@ -111,12 +112,12 @@ impl Bench {
     async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Answer {
         let cloud = self.cloud.as_ref().filter(|_| request.uri().path() == "/test/cloud");
         if request.uri().path() != "/test" && cloud.is_none() {
-            return server::respond(&self.site(), &self.who, &self.out(), request, |_| {}).await;
+            return server::respond(&self.site(), &self.cloud, &self.who, &self.out(), request, |_| {}).await;
         }
         let body = request.into_body().collect().await.unwrap().to_bytes();
         let ask = serde_json::from_slice(&body).unwrap();
         let told = match cloud {
-            Some(cloud) => Ok(pass_on(cloud, &ask, &self.out()).await),
+            Some(cloud) => Ok(pass_on(&cloud.lookups().cloud, &ask, &self.out()).await),
             None => self.tell(&ask).await,
         };
         match told {
@@ -229,7 +230,7 @@ async fn bench() -> Result<()> {
         Ok(url) => {
             let door = std::env::var("DOOR_FILE").ok();
             let door = door.map(|path| Door::read(&path)).transpose()?;
-            Some(Cloud::new(Http::new(&url, door)?))
+            Some(Front::new(Http::new(&url, door)?))
         }
         Err(_) => None,
     };

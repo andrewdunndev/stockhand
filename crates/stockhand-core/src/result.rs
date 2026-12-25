@@ -100,6 +100,8 @@ impl<'a> Iterator for Fields<'a> {
     }
 }
 
+/// A file as a message names it. The size is the sender's word.
+#[derive(Clone)]
 pub struct Digest {
     pub hash: String,
     pub size: u64,

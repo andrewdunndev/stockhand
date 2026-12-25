@@ -1,7 +1,7 @@
 //! The cloud behind a site: what its answers mean, and when the site asks it nothing.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::cache::sha256;
 use crate::{Outside, Result, lock};
@@ -45,6 +45,21 @@ pub trait Upstream {
     type Body;
     /// Sends one request, once. Fails if no whole head came back in time. Follows no redirect.
     async fn send(&self, ask: Ask<'_, Self::Body>) -> Result<Reply<Self::Body>>;
+    /// The same bytes. But it fails, and notes why, if there are fewer or more, or if they take far too long.
+    fn bounded(&self, body: Self::Body, least: u64, most: u64) -> (Self::Body, Flaw);
+}
+
+/// What was wrong with the bytes that the cloud gave, if anything. The store that read them cannot tell its own errors
+/// from the cloud's.
+#[derive(Clone, Default)]
+pub struct Flaw(Arc<Mutex<Option<String>>>);
+impl Flaw {
+    pub fn note(&self, why: String) {
+        lock(&self.0).get_or_insert(why);
+    }
+    pub fn take(&self) -> Option<String> {
+        lock(&self.0).take()
+    }
 }
 
 /// What a usable answer says.
@@ -200,6 +215,21 @@ impl<U: Upstream> Cloud<U> {
             trouble.refuse(whose, reply.status, &reply.words, now);
         }
         Said::Answer(meaning, reply)
+    }
+
+    /// See `Upstream::bounded`. A flaw does not count by itself: `broken` does that.
+    pub fn bounded(&self, body: U::Body, least: u64, most: u64) -> (U::Body, Flaw) {
+        self.upstream.bounded(body, least, most)
+    }
+
+    /// Notes that the bytes of an answer were too few, too many or wrong. It is a bad answer after all.
+    pub fn broken(&self, out: &impl Outside) {
+        lock(&self.trouble).bad(out.now());
+    }
+
+    /// Whether a request would not be sent, whoever asks.
+    pub fn is_away(&self, out: &impl Outside) -> bool {
+        lock(&self.trouble).away.is_some_and(|since| waits(since, out.now()))
     }
 
     /// Notes whether a lookup had its answer in time. A cloud that only trickles gives no bad answer.

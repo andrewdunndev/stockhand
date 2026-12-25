@@ -5,11 +5,12 @@ use std::sync::LazyLock;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
-use crate::result::{Malformed, Read, difference, is_hash, read_result, read_tree};
+use crate::result::{Digest as Named, Malformed, Read, difference, is_hash, read_result, read_tree};
 use crate::sql::{D1_CAP, GRACE, PAGE, ROW, sql};
 use crate::{Blobs, Db, Done, Error, Outside, Result, Row, Rows, Stmt, Stored, failed};
 
 /// One project's stores and caps. Nothing below ever sees another project.
+#[derive(Clone)]
 pub struct Project<D, B> {
     pub name: String,
     pub db: D,
@@ -23,7 +24,7 @@ pub struct Project<D, B> {
 }
 
 /// One request's look at a project, by someone who may be there.
-pub(crate) struct Visit<'a, D, B, O> {
+pub struct Visit<'a, D, B, O> {
     pub project: &'a Project<D, B>,
     /// Whose day this request counts in.
     pub who: String,
@@ -33,11 +34,11 @@ pub(crate) struct Visit<'a, D, B, O> {
     pub max_rows_day: Option<i64>,
     pub out: &'a O,
     /// The state as this request saw it last.
-    pub seen: Option<State>,
+    pub(crate) seen: Option<State>,
 }
 
 /// `outcome` goes to the log, and to the client when the status is not 200.
-pub(crate) struct Answer<S> {
+pub struct Answer<S> {
     pub status: u16,
     pub outcome: Cow<'static, str>,
     /// Something to look into, though the request was answered.
@@ -105,9 +106,9 @@ impl<S> Answer<S> {
 const SMALL: i64 = 16 * 1024; // up to here a file lives in its row
 const DIFFERS: &str = "!"; // stands in `confirmed` once a member sent another result
 pub(crate) const SAMPLE: i64 = 1000; // what one counted request or row stands for
-const MAX_FILES: usize = 10_000;
+pub(crate) const MAX_FILES: usize = 10_000;
 const MIB: i64 = 1024 * 1024;
-const MAX_TREE: i64 = 16 * MIB;
+pub(crate) const MAX_TREE: i64 = 16 * MIB;
 pub(crate) const MAX_RESULT: i64 = MIB;
 /// The largest number that JavaScript counts exactly: later than any day.
 const NEVER: i64 = 9_007_199_254_740_991;
@@ -139,16 +140,16 @@ pub(crate) fn per_day(month: i64) -> i64 {
 /// What a statement that has STATE found in it.
 #[derive(Clone, Copy)]
 pub(crate) struct State {
-    spent: i64,
+    pub spent: i64,
     no_rows: i64,
     no_puts: i64,
-    emptying: i64,
+    pub emptying: i64,
     emptied: i64,
-    full: bool,
+    pub full: bool,
 }
 
 /// `tenths` of ten stretch the limits on requests.
-fn limits<D, B, O>(p: &Visit<'_, D, B, O>, tenths: i64) -> String {
+pub(crate) fn limits<D, B, O>(p: &Visit<'_, D, B, O>, tenths: i64) -> String {
     let project = p.project;
     let (requests, rows, puts) = (project.max_requests, project.max_rows, project.max_puts);
     let stretched = |number: i64| number.saturating_mul(tenths) / 10;
@@ -163,8 +164,12 @@ fn limits<D, B, O>(p: &Visit<'_, D, B, O>, tenths: i64) -> String {
     .to_string()
 }
 
-fn not_stored<S>() -> Answer<S> {
+pub(crate) fn not_stored<S>() -> Answer<S> {
     Answer::new(404, "not stored")
+}
+/// For a site that cannot store what the cloud may have.
+pub(crate) fn closed<S>() -> Answer<S> {
+    Answer::new(404, "not stored, and there is no room to get it from the cloud")
 }
 // The reasons for a 507. Each says when it ends.
 const LATER: &str = "builds go on without the cache until";
@@ -223,7 +228,9 @@ pub(crate) fn is_spent<S>(answer: &Answer<S>) -> bool {
 
 /// Whether an hourly run might make the room that it asks for.
 pub(crate) fn wants_room<S>(answer: &Answer<S>) -> bool {
-    [full::<S>(), no_room()].iter().any(|one| one.outcome == answer.outcome)
+    [full::<S>(), no_room(), closed()]
+        .iter()
+        .any(|one| one.outcome == answer.outcome)
 }
 
 /// Why a batch stored nothing, from the state it read itself: a later look may find another.
@@ -249,7 +256,7 @@ pub fn sha256(bytes: &[u8]) -> String {
 }
 
 /// Runs statements in one transaction.
-async fn batch<const N: usize>(db: &impl Db, stmts: [Stmt; N]) -> Result<[Rows; N]> {
+pub(crate) async fn batch<const N: usize>(db: &impl Db, stmts: [Stmt; N]) -> Result<[Rows; N]> {
     each(db.batch(stmts.into()).await?)
 }
 /// What each of N statements did.
@@ -257,7 +264,7 @@ pub(crate) fn each<const N: usize>(done: Done) -> Result<[Rows; N]> {
     let missing = |rows: Vec<Rows>| Error(format!("the database answered {} statements of {N}", rows.len()));
     done.results.try_into().map_err(missing)
 }
-async fn run(db: &impl Db, stmt: Stmt) -> Result<Rows> {
+pub(crate) async fn run(db: &impl Db, stmt: Stmt) -> Result<Rows> {
     let [rows] = batch(db, [stmt]).await?;
     Ok(rows)
 }
@@ -268,7 +275,7 @@ pub(crate) fn only(rows: Rows) -> Result<Row> {
     rows.rows.into_iter().next().ok_or_else(missing)
 }
 
-fn look<D, B, O>(p: &mut Visit<'_, D, B, O>, rows: Rows) -> Result<(State, Row)> {
+pub(crate) fn look<D, B, O>(p: &mut Visit<'_, D, B, O>, rows: Rows) -> Result<(State, Row)> {
     let row = only(rows)?;
     let state = State {
         spent: row.int("spent"),
@@ -336,7 +343,7 @@ pub(crate) async fn count<D: Db, B, O: Outside>(p: &Visit<'_, D, B, O>, add: Cou
 
 /// Counts the rows that a client's batch wrote. About one batch in 1,000 rows is counted, as 1,000, so that counting
 /// costs little; a batch of more is always counted, as it is.
-async fn count_rows<D: Db, B, O: Outside>(p: &Visit<'_, D, B, O>, batch: &[Rows]) {
+pub(crate) async fn count_rows<D: Db, B, O: Outside>(p: &Visit<'_, D, B, O>, batch: &[Rows]) {
     let rows = batch.iter().map(|one| one.written).sum::<i64>();
     if p.out.chance() * (SAMPLE as f64) < rows as f64 {
         let rows = rows.max(SAMPLE);
@@ -605,7 +612,7 @@ async fn use_result<D: Db, B, O: Outside>(p: &mut Visit<'_, D, B, O>, hash: &str
 }
 
 /// What ends the storing of a result early.
-enum Fault {
+pub(crate) enum Fault {
     Malformed(Malformed),
     Failed(Error),
 }
@@ -645,8 +652,7 @@ async fn store_result<D: Db, B: Blobs, O: Outside>(
     hash: &str,
     body: &[u8],
 ) -> std::result::Result<Option<Answer<B::Body>>, Fault> {
-    let Project { db, bucket, .. } = p.project;
-    let missing = || Answer::new(409, "a file this result names is not stored, upload the files first");
+    let db = &p.project.db;
     let result = read_result(body)?;
     let mut named = Names::default();
     named.extend(result.files.iter().chain(&result.trees));
@@ -666,30 +672,12 @@ async fn store_result<D: Db, B: Blobs, O: Outside>(
         return Ok(Some(compare(p, hash, &stored, first, &result).await?));
     }
 
-    let mut trees = Names::default();
-    trees.extend(&result.trees);
-    for tree in &trees.list {
-        let file = get_file(p, tree).await?;
-        if file.status == 507 {
-            return Ok(Some(file));
-        }
-        let Some(body) = file.body else {
-            return Ok(Some(missing()));
-        };
-        if file.bytes.unwrap_or_default() > MAX_TREE {
-            return Ok(Some(large_tree()));
-        }
-        let bytes = match body {
-            Body::Bytes(bytes) => bytes,
-            Body::Stream(_, mut stream) => bucket.read(&mut stream).await?,
-        };
-        named.extend(&read_tree(&bytes)?);
-        if named.list.len() > MAX_FILES {
-            return Ok(Some(many_files()));
-        }
+    if let Some(refused) = open_trees(p, &result.trees, &mut named).await? {
+        return Ok(Some(refused));
     }
 
-    let files = Json::from(named.list).to_string();
+    let hashes: Vec<String> = named.list.into_iter().map(|file| file.hash).collect();
+    let files = Json::from(hashes).to_string();
     let shape = sha256(Json::from(result.paths).to_string().as_bytes());
     let done = batch(
         db,
@@ -731,17 +719,53 @@ async fn store_result<D: Db, B: Blobs, O: Outside>(
     Ok(Some(refusal(&state, missing())))
 }
 
-/// Hashes in the order they came, each once, without the empty file.
+fn missing<S>() -> Answer<S> {
+    Answer::new(409, "a file this result names is not stored, upload the files first")
+}
+
+/// Adds the files that these stored trees name. If a result with them cannot be stored, it says why.
+pub(crate) async fn open_trees<D: Db, B: Blobs, O: Outside>(
+    p: &mut Visit<'_, D, B, O>,
+    trees: &[Named],
+    named: &mut Names,
+) -> std::result::Result<Option<Answer<B::Body>>, Fault> {
+    let bucket = &p.project.bucket;
+    let mut each = Names::default();
+    each.extend(trees);
+    for tree in &each.list {
+        let file = get_file(p, &tree.hash).await?;
+        if file.status == 507 {
+            return Ok(Some(file));
+        }
+        let Some(body) = file.body else {
+            return Ok(Some(missing()));
+        };
+        if file.bytes.unwrap_or_default() > MAX_TREE {
+            return Ok(Some(large_tree()));
+        }
+        let bytes = match body {
+            Body::Bytes(bytes) => bytes,
+            Body::Stream(_, mut stream) => bucket.read(&mut stream).await?,
+        };
+        named.extend(&read_tree(&bytes)?);
+        if named.list.len() > MAX_FILES {
+            return Ok(Some(many_files()));
+        }
+    }
+    Ok(None)
+}
+
+/// Files in the order they came, each once, without the empty one.
 #[derive(Default)]
-struct Names {
-    list: Vec<String>,
+pub(crate) struct Names {
+    pub list: Vec<Named>,
     seen: HashSet<String>,
 }
 impl Names {
-    fn extend<'a>(&mut self, files: impl IntoIterator<Item = &'a crate::result::Digest>) {
+    pub fn extend<'a>(&mut self, files: impl IntoIterator<Item = &'a Named>) {
         for file in files {
             if file.hash != EMPTY && self.seen.insert(file.hash.clone()) {
-                self.list.push(file.hash.clone());
+                self.list.push(file.clone());
             }
         }
     }
