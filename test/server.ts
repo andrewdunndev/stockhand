@@ -66,6 +66,8 @@ export interface Program {
 	/** Every JSON object that it wrote on a line of its own. */
 	lines: Line[];
 	stop: () => Promise<void>;
+	/** Asks it to end. Returns its exit code. */
+	end: () => Promise<number | null>;
 }
 
 /** Runs a server until it answers. */
@@ -111,7 +113,13 @@ export async function launch(command: string[], port: number, env: Record<string
 			),
 		);
 	};
-	return { base, output: () => output, lines, stop };
+	const end = async () => {
+		child.kill("SIGTERM");
+		await until("the program ends", async () => child.exitCode !== null || child.signalCode !== null, 15);
+		running.delete(child);
+		return child.exitCode;
+	};
+	return { base, output: () => output, lines, stop, end };
 }
 
 // --- GitLab's stand-in: a key made here, and the key set.
@@ -196,12 +204,30 @@ export async function start() {
 		async lines(): Promise<Line[]> {
 			const mark = ++marks;
 			await ask({ mark });
-			await until("the log is read", async () => program.lines.filter((line) => line.mark === mark).length === 2, 10);
+			const there = async () => program.lines.filter((line) => line.mark === mark).length === 2;
+			await until("the log is read", there, 10).catch((error) => {
+				throw new Error(`${error.message}, the program's last words:\n${program.output().slice(-3000)}`);
+			});
 			return program.lines.slice(read).filter((line) => line.mark === undefined);
 		},
 		async forget() {
 			await cache.lines();
 			read = program.lines.length;
+		},
+		/**
+		 * What breaks the invariant: every file that a result names has a row at least as recently used, and every
+		 * key has its object.
+		 */
+		async broken(project = "one") {
+			const { rows, objects } = await ask({
+				project,
+				sql: [
+					`SELECT r.hash AS result, j.value AS file, NULL AS key FROM results r, json_each(r.files) j
+					LEFT JOIN files f ON f.hash = j.value WHERE f.hash IS NULL OR f.used < r.used
+					UNION ALL SELECT NULL, hash, key FROM files WHERE key IS NOT NULL`,
+				],
+			});
+			return rows.filter(({ key }) => !key || !objects.includes(String(key)));
 		},
 		/** A crash, and a new process with the same stores and settings. Only here may the clock go back. */
 		async restart(ahead = plan.ahead) {

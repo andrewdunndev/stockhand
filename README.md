@@ -11,6 +11,9 @@ CI job on the main branch stores what it built, and every other build downloads 
 
 ![One Worker answers Bazel, keeps results and small files as rows in D1 and larger files as objects in R2, and cleans both up every hour so that they stay under their caps.](diagrams/where-a-request-goes.svg)
 
+To have the cache inside your own network instead, without Cloudflare, run the same rules as
+[one program with SQLite and files](docs/local.md).
+
 ## Is it for you?
 
 - Only CI jobs on **gitlab.com** can fill the cache, here from a protected main branch. A self-managed GitLab or
@@ -188,6 +191,7 @@ npx wrangler deploy
 ## More
 
 - [Reference](docs/reference.md): every setting, answer and log field, and a second project or person.
+- [Run it in your own network](docs/local.md): settings, limits, metrics, upgrade.
 - [Operations](docs/operations.md): limits, cost, keeping strangers out, stopping a flood, emptying the cache,
   removing a project.
 - Help: [open an issue](https://gitlab.com/dunn.dev/stockhand/-/work_items), or report a vulnerability as

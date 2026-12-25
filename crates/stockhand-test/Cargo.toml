@@ -1,0 +1,30 @@
+[package]
+name = "stockhand-test"
+description = "The program under test, with a test's hands on it. Never shipped."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "race"
+required-features = ["small"]
+
+[features]
+small = ["stockhand-core/small"]
+
+[dependencies]
+stockhand-core.workspace = true
+stockhand-local.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[lints]
+workspace = true

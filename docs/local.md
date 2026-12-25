@@ -1,0 +1,152 @@
+# Run it in your own network
+
+The same cache as one program for Linux on x86-64, for example beside your CI runners. It needs no Cloudflare
+account: it keeps small files in SQLite and larger ones on disk. The rules, the paths and the answers are those of
+the Worker, and the [reference](reference.md) holds for both.
+
+- Only CI jobs on gitlab.com can fill it, as with the Worker. The program must reach
+  `https://gitlab.com` for the public keys, once an hour.
+- It speaks plain HTTP. Put a proxy with TLS in front, or the tokens cross your network readable.
+- It is new, and not run in production yet. CI tests it with Bazel 9.4.0 and 8.9.0.
+
+## Start it
+
+You need [Podman](https://podman.io) and systemd. Take `<tag>` from the
+[releases](https://gitlab.com/dunn.dev/stockhand/-/releases); v0.2.0 and older have no image.
+
+1. Write `/etc/stockhand/config.json`. A project's settings are those of the README's
+   [step 3](../README.md#install), and its step 2 makes the token and the hash.
+
+   ```json
+   {
+     "host": "cache.example.com",
+     "projects": {
+       "my-app": {
+         "max_bytes": 200000000000,
+         "readers": [{ "name": "ann", "sha256": "<hash>" }],
+         "ci_rules": [
+           { "issuer": "https://gitlab.com", "access": "read", "claims": { "project_id": "123" } },
+           { "issuer": "https://gitlab.com", "access": "write", "claims": { "project_id": "123",
+             "ref_path": "refs/heads/main", "ref_type": "branch", "ref_protected": "true",
+             "pipeline_source": "push" } }
+         ]
+       }
+     }
+   }
+   ```
+
+   The file holds no secret. The program runs as user 65532, so make it readable:
+   `sudo chmod 644 /etc/stockhand/config.json`.
+
+2. Write `/etc/containers/systemd/stockhand.container`:
+
+   ```ini
+   [Container]
+   Image=registry.gitlab.com/dunn.dev/stockhand:<tag>
+   Volume=/etc/stockhand/config.json:/etc/stockhand/config.json:ro,Z
+   Volume=stockhand:/data:U
+   PublishPort=127.0.0.1:8080:8080
+   ReadOnly=true
+   DropCapability=all
+   NoNewPrivileges=true
+   HealthCmd=["/stockhand","health","/etc/stockhand/config.json"]
+
+   [Service]
+   Restart=always
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   `:U` gives the volume to the program's user. Without it the program ends and says that it cannot use `/data`.
+
+3. Start it, and ask for its health:
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl start stockhand
+   curl -i http://127.0.0.1:8080/healthz
+   ```
+
+4. Put your proxy in front. With Caddy this is all, if it has a certificate for the name:
+
+   ```
+   cache.example.com {
+     reverse_proxy 127.0.0.1:8080
+   }
+   ```
+
+Then [check](../README.md#check-that-it-works) and [use](../README.md#use-it) it as the README says.
+
+Without a container, download `stockhand-linux-amd64` from the release, set `data` to a folder that its user may
+write to, and run `stockhand serve <file>`. It needs nothing else on the machine.
+
+## Settings
+
+The program reads its file once, so restart it after a change. What it cannot start with, it says on stderr, and it
+exits with 2. A mistake inside one project stops only that project: it answers 503, `/healthz` turns red, and the
+log names the mistake.
+
+| Key | Default | What it is |
+| --- | --- | --- |
+| `host` | none | The cache's name, without `https://`. CI tokens must be made for it. Without it, every CI job is refused |
+| `listen` | `0.0.0.0:8080` | Where it answers |
+| `metrics` | off | Where it tells its [metrics](#watch-it) |
+| `data` | `/data` | The folder for everything it stores. Only one program can use it at a time |
+| `projects` | none | By name, each with its [project settings](reference.md#project-settings). At least one |
+
+The list of projects has no stores to name: each project gets a folder in `data`.
+
+The program gets GitLab's keys through a proxy if `HTTPS_PROXY` is set, and minds `NO_PROXY`. `ALL_PROXY` comes
+first if both are set. It trusts the public certificate authorities that are built into it, and no others, so a proxy
+that opens TLS does not work.
+
+## Limits
+
+- `max_bytes` is 30 GB unless you set it. Take at most 80% of the disk for all projects together: it does not count
+  the databases, of up to about 1.5 GB each.
+- `max_requests`, `max_rows` and `max_puts` guard a bill, so here they hold only if you set them. Then a day may use
+  a tenth, as in the Worker. Where none is set, [`/usage`](reference.md#usage) shows 9007199254740991, and for the
+  day a tenth of that.
+- `dollars` in `/usage` is what the same use would cost at Cloudflare. Here nobody bills it.
+- When the disk is full, uploads get a 507 that says so, or a 503 if even the database cannot write. Builds go on
+  without the cache.
+- When a project needs room, the hourly run comes early, at most once a minute.
+
+## Watch it
+
+- `/healthz` is as in the [reference](reference.md#healthz). `stockhand health <file>` asks for it and exits with 1
+  if it is red.
+- The log is on stdout, errors on stderr: `journalctl -u stockhand`. Its [lines](reference.md#log-lines) are the
+  Worker's.
+- With `"metrics": "0.0.0.0:9090"`, `GET /metrics` on that address answers in Prometheus' format. It names your
+  projects and asks for no token, so do not publish it.
+
+| Metric | Labels |
+| --- | --- |
+| `stockhand_last_run_timestamp_seconds` | `project` |
+| `stockhand_bytes` | `project`, `store`: `blobs` or `db` |
+| `stockhand_max_bytes` | `project` |
+| `stockhand_answers_total` | `kind`, `method`, `status`, and `project` if the login was valid. `other` stands for any other path or method |
+
+## Upgrade
+
+Read the [changelog](../CHANGELOG.md), change the tag in `stockhand.container`, and run
+`sudo systemctl daemon-reload && sudo systemctl restart stockhand`. The program changes its tables by itself when it
+starts. An older one does not start on a newer one's data.
+
+A stop lets running requests finish for 8 seconds. A program that is killed loses nothing that it has confirmed. When
+the machine loses power, the last few entries may be gone, and are built again.
+
+## Empty a project, or remove it
+
+Stop the program, delete the project's folder in `data`, and start it. With the volume from above:
+
+```sh
+sudo systemctl stop stockhand
+sudo rm -r "$(sudo podman volume inspect stockhand --format '{{.Mountpoint}}')/my-app"
+sudo systemctl start stockhand
+```
+
+To remove the project, take it out of the settings too. A folder that no setting names stays, and the log names it
+at each start.

@@ -1,0 +1,10 @@
+//! The cache as one program, with SQLite and files.
+
+pub mod database;
+pub mod files;
+pub mod metrics;
+pub mod outside;
+pub mod program;
+pub mod server;
+pub mod settings;
+pub mod timer;

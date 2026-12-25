@@ -1,0 +1,35 @@
+[package]
+name = "stockhand-core"
+description = "The rules of the cache, without any I/O of their own."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Pages and a database so small that the race fills them with a few dozen files. For nothing else.
+small = []
+
+[dependencies]
+base64.workspace = true
+rsa.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+# A panic costs a request, so nothing here may bring one. The test crate has no such list.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+expect_used = "forbid"
+indexing_slicing = "forbid"
+panic = "forbid"
+print_stderr = "forbid"
+print_stdout = "forbid"
+string_slice = "forbid"
+todo = "forbid"
+unimplemented = "forbid"
+unreachable = "forbid"
+unwrap_used = "forbid"

@@ -140,20 +140,9 @@ beforeEach(async () => {
 	await cache.forget();
 });
 
-/** Every file that a result names has a row at least as recently used, and every key has its object. */
 afterEach(async () => {
 	const wrong: unknown[] = [];
-	for (const project of PROJECTS) {
-		const { rows, objects } = await cache.ask({
-			project,
-			sql: [
-				`SELECT r.hash AS result, j.value AS file, NULL AS key FROM results r, json_each(r.files) j
-				LEFT JOIN files f ON f.hash = j.value WHERE f.hash IS NULL OR f.used < r.used
-				UNION ALL SELECT NULL, hash, key FROM files WHERE key IS NOT NULL`,
-			],
-		});
-		wrong.push(...rows.filter(({ key }) => !key || !objects.includes(String(key))));
-	}
+	for (const project of PROJECTS) wrong.push(...(await cache.broken(project)));
 	if (broken) expect(wrong, "the case says that it breaks the stores").not.toEqual([]);
 	else expect(wrong, "results without their files, and keys without an object").toEqual([]);
 });

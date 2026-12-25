@@ -49,7 +49,7 @@ async function identifyJob(
 	farm: Config["farm"],
 	audience: string | null,
 ): Promise<Identity | null> {
-	const wrong = audience ? rules.map(mistake).find(Boolean) : "set HOST to this Worker's host name";
+	const wrong = audience ? rules.map(mistake).find(Boolean) : "set HOST to the cache's host name";
 	if (wrong) {
 		const error = `CI is refused for ${audience ?? "every project"}: ${wrong}`;
 		if (!told.has(error)) console.error(JSON.stringify({ kind: "config", error }));
