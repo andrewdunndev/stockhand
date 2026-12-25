@@ -1,11 +1,9 @@
 // What every test file over HTTP shares: a program of its own, a clean start for each case, and a look at the
 // stores after it.
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, expect } from "vitest";
 import type { Config } from "../src/config.ts";
-import { MAIN, sign, start } from "./server.ts";
+import { MAIN, MIGRATIONS, sign, start } from "./server.ts";
 
 export const cache = await start();
 afterAll(() => cache.stop());
@@ -110,11 +108,6 @@ export const errors = async () => (await cache.lines()).filter((line) => line.er
 
 const PROJECTS = ["one", "two", "my-app", "usage", "old"];
 const TABLES = ["files", "results", "state", "usage", "disagreements"];
-const FOLDER = join(import.meta.dirname, "../migrations");
-/** The text of each migration, in order. */
-export const MIGRATIONS = readdirSync(FOLDER)
-	.sort()
-	.map((name) => readFileSync(join(FOLDER, name), "utf8"));
 /** Triggers go with their tables. */
 export const DROP = TABLES.map((name) => `DROP TABLE IF EXISTS ${name}`);
 

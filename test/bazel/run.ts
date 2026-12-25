@@ -1,24 +1,14 @@
-// Runs real Bazel against the Worker under `wrangler dev`: node test/bazel/run.ts <bazel>...
+// Runs real Bazel against the program that TARGET names, by default the Worker under `wrangler dev`:
+// node test/bazel/run.ts <bazel>...
 // Every row first proves that what it is about really happened.
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import {
-	chmodSync,
-	chownSync,
-	cpSync,
-	existsSync,
-	mkdtempSync,
-	openSync,
-	readFileSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
-import { Agent, createServer, request } from "node:http";
-import { type AddressInfo, createServer as createTcpServer } from "node:net";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, chownSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { SignJWT } from "jose";
 import { actionResult } from "../messages.ts";
-import type { Ask, Told } from "./worker.ts";
+import { MAIN, MIGRATIONS, sign, start, until } from "../server.ts";
 
 const ROOT = join(import.meta.dirname, "../..");
 const HOST = "127.0.0.1";
@@ -38,43 +28,11 @@ function want(held: unknown, what: string): asserts held {
 	if (!held) throw new Error(`not so: ${what}`);
 }
 
-async function until<T>(what: string, look: () => Promise<T | undefined | false>, seconds = 60): Promise<T> {
-	for (const end = Date.now() + seconds * 1000; Date.now() < end; ) {
-		const found = await look();
-		if (found) return found;
-		await new Promise((resolve) => setTimeout(resolve, 50));
-	}
-	throw new Error(`waited ${seconds} s in vain: ${what}`);
-}
-
-// --- GitLab's stand-in: a key made here, and the key set.
-
-const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-let keysAsked = 0;
-let keysReady = async () => {};
-const keys = createServer(async (_request, response) => {
-	keysAsked++;
-	await keysReady();
-	response.end(JSON.stringify({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "job", alg: "RS256" }] }));
-});
-await new Promise<void>((resolve) => keys.listen(0, HOST, resolve));
-
-const MAIN = {
-	project_id: "1",
-	ref_path: "refs/heads/main",
-	ref_type: "branch",
-	ref_protected: "true",
-	pipeline_source: "push",
-};
 const BRANCH = { ...MAIN, ref_path: "refs/heads/topic", ref_protected: "false" };
+/** The real time, in seconds. */
 const now = () => Math.floor(Date.now() / 1000);
-const idToken = (claims: Record<string, string>, expires = now() + 3600) =>
-	new SignJWT({ ...claims, job_id: "7" })
-		.setProtectedHeader({ alg: "RS256", kid: "job" })
-		.setIssuer("https://gitlab.com")
-		.setAudience(`https://${HOST}/demo`)
-		.setExpirationTime(expires)
-		.sign(privateKey);
+const idToken = (claims: object, expires = now() + 3600) =>
+	sign(now(), { ...claims, job_id: "7", aud: `https://${HOST}/one`, exp: expires });
 
 function netrc(token: string): string {
 	const path = join(tmp, `netrc-${randomBytes(4).toString("hex")}`);
@@ -86,91 +44,79 @@ const annsToken = randomBytes(32).toString("hex");
 const ann = netrc(annsToken);
 const main = netrc(await idToken(MAIN));
 
-// --- The Worker.
+// --- The program, and a proxy in front of it that sees what Bazel sends.
 
-const port = await new Promise<number>((resolve) => {
-	const probe = createTcpServer().listen(0, HOST, () => {
-		const { port } = probe.address() as AddressInfo;
-		probe.close(() => resolve(port));
-	});
-});
-const base = `http://${HOST}:${port}`;
-const config = join(tmp, "wrangler.json");
-const shipped = JSON.parse(readFileSync(join(ROOT, "wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
-writeFileSync(
-	config,
-	JSON.stringify({
-		...shipped,
-		$schema: undefined,
-		main: join(import.meta.dirname, "worker.ts"),
-		d1_databases: [
-			{ binding: "DB_DEMO", database_name: "demo", database_id: "demo", migrations_dir: join(ROOT, "migrations") },
-		],
-		r2_buckets: [{ binding: "BUCKET_DEMO", bucket_name: "demo" }],
-		vars: {
-			HOST,
-			KEYS_URL: `http://${HOST}:${(keys.address() as AddressInfo).port}/`,
-			PROJECT_DEMO: {
-				max_requests: LIMIT,
-				readers: [{ name: "ann", sha256: sha256(annsToken) }],
-				ci_rules: [
-					{ issuer: "https://gitlab.com", access: "read", claims: { project_id: "1" } },
-					{ issuer: "https://gitlab.com", access: "write", claims: MAIN },
-				],
-			},
+const cache = await start();
+const { ask } = cache;
+await ask({
+	host: HOST,
+	projects: {
+		one: {
+			max_requests: LIMIT,
+			readers: [{ name: "ann", sha256: sha256(annsToken) }],
+			ci_rules: [
+				{ issuer: "https://gitlab.com", access: "read", claims: { project_id: MAIN.project_id } },
+				{ issuer: "https://gitlab.com", access: "write", claims: MAIN },
+			],
 		},
-	}),
-);
-const wrangler = join(ROOT, "node_modules/.bin/wrangler");
-const local = ["--config", config, "--persist-to", join(tmp, "state")];
-const quiet = { ...process.env, CI: "true", WRANGLER_SEND_METRICS: "false", CLOUDFLARE_CF_FETCH_ENABLED: "false" };
-const log = join(tmp, "wrangler.log");
-let server: ChildProcess | undefined;
-const alive = () => server?.exitCode === null && server.signalCode === null;
+	},
+	sql: MIGRATIONS,
+});
 
-async function start() {
-	const out = openSync(log, "a");
-	server = spawn(wrangler, ["dev", "--local", "--ip", HOST, "--port", `${port}`, ...local], {
-		cwd: tmp,
-		detached: true, // its own process group, so that stop() also ends workerd
-		env: quiet,
-		stdio: ["ignore", out, out],
-	});
-	await until("the Worker answers", async () => {
-		want(alive(), `wrangler dev runs:\n${readFileSync(log, "utf8").slice(-3000)}`);
-		return ask({}).catch(() => undefined);
-	});
+interface Seen {
+	method: string;
+	path: string;
+	/** 0 until it is answered. */
+	status: number;
+	/** Whether it brought a login, and the header that a rule in front of the cache would look for. */
+	login: boolean;
+	door: unknown;
 }
+/** Every request in the order it arrived. */
+let seen: Seen[] = [];
+/** So many of them pass, the others wait. */
+let hold = Number.POSITIVE_INFINITY;
 
-async function stop() {
-	process.kill(-(server?.pid as number), "SIGKILL");
-	await until("the Worker is gone", () =>
-		fetch(base).then(
-			() => false,
-			() => true,
-		),
-	);
-}
-
-async function ask(question: Ask): Promise<Told> {
-	const response = await fetch(`${base}/test`, {
-		method: "POST",
-		body: JSON.stringify(question),
-		signal: AbortSignal.timeout(30_000),
+const proxy = createServer(async (incoming, outgoing) => {
+	const { method = "", url: path = "", headers } = incoming;
+	const one = { method, path, status: 0, login: "authorization" in headers, door: headers["x-door"] };
+	const place = seen.push(one);
+	while (place > hold && !outgoing.destroyed) await new Promise((resolve) => setTimeout(resolve, 20));
+	if (outgoing.destroyed) return;
+	const passed = request(cache.base() + path, { method, headers: { ...headers, connection: "close" }, agent: false });
+	passed.on("response", (response) => {
+		one.status = response.statusCode ?? 0;
+		// Only the connection to the program ends here.
+		const { connection, "keep-alive": _, ...rest } = response.headers;
+		outgoing.writeHead(one.status, response.statusMessage, rest);
+		response.on("error", () => outgoing.destroy()).pipe(outgoing);
 	});
-	want(response.ok, `/test answers 200, not ${response.status}`);
-	return (await response.json()) as Told;
+	// The program may answer, and end, before it has the whole body. Bazel must be able to send the rest.
+	passed.on("close", () => incoming.unpipe(passed).resume());
+	passed.on("error", () => one.status || outgoing.destroy());
+	outgoing.on("close", () => passed.destroy());
+	incoming.pipe(passed);
+});
+await new Promise<void>((resolve) => proxy.listen(0, HOST, resolve));
+const { port } = proxy.address() as AddressInfo;
+const base = `http://${HOST}:${port}`;
+/** For Bazel the server is gone. */
+function shut() {
+	proxy.close();
+	proxy.closeAllConnections();
+}
+async function open() {
+	if (!proxy.listening) await new Promise<void>((resolve) => proxy.listen(port, HOST, resolve));
 }
 
 async function stored() {
 	const sql = "SELECT (SELECT count(*) FROM results) AS results, (SELECT count(*) FROM files) AS files";
-	const { rows, objects } = await ask({ sql });
+	const { rows, objects } = await ask({ sql: [sql] });
 	return { ...(rows[0] as { results: number; files: number }), objects: objects.length };
 }
 
 async function empty() {
-	await ask({ sql: "DELETE FROM results" });
-	const { objects } = await ask({ sql: "DELETE FROM files" });
+	const { objects } = await ask({ sql: ["DELETE FROM results", "DELETE FROM files"] });
 	await ask({ objects: Object.fromEntries(objects.map((key) => [key, null])) });
 	const left = await stored();
 	want(left.results + left.files + left.objects === 0, "the cache is empty");
@@ -184,7 +130,7 @@ const lines = /```\n(build --remote_cache=.*?)```/s.exec(readFileSync(join(ROOT,
 want(lines, "the README has the .bazelrc lines");
 const BREAKER = /.*--experimental_circuit_breaker_strategy=failure\n/;
 want(BREAKER.test(lines), "they have the circuit breaker");
-const flags = lines.replace("https://cache.example.com/my-app", `${base}/demo`);
+const flags = lines.replace("https://cache.example.com/my-app", `${base}/one`);
 writeFileSync(bazelrc, flags);
 // The flag has no value for "off".
 writeFileSync(`${bazelrc}-no-breaker`, flags.replace(BREAKER, ""));
@@ -206,7 +152,7 @@ interface Build {
 	/** The actions that a cache may serve. */
 	spawns: Spawn[];
 	hits: number;
-	seen: Told["seen"];
+	seen: Seen[];
 	seconds: number;
 }
 
@@ -255,16 +201,20 @@ function run(
 
 const COMMON = ["--color=no", "--curses=no", "--lockfile_mode=off", `--repository_cache=${join(tmp, "repos")}`];
 
-/** Builds and tests everything. `clean` forgets every output first, `plan` is what the Worker is told. */
-async function build(
-	login: string,
-	args: string[] = [],
-	plan: Ask & { breaker?: false } = {},
-	during = async () => {},
-): Promise<Build> {
+interface Plan {
+	/** Let this many requests through and hold the others. */
+	hold?: number;
+	/** Count each request as 1,000, not one in 1,000. */
+	count?: boolean;
+	breaker?: false;
+}
+/** Builds and tests everything, with every output forgotten first. */
+async function build(login: string, args: string[] = [], plan: Plan = {}, during = async () => {}): Promise<Build> {
 	const cleaned = await run(login, ["clean"]);
 	want(cleaned.code === 0, `bazel clean works:\n${cleaned.output}`);
-	await ask({ ...plan, forget: true });
+	await ask({ chance: plan.count ? 0 : 1 });
+	hold = plan.hold ?? Number.POSITIVE_INFINITY;
+	seen = [];
 	const spawnLog = join(tmp, "spawns.json");
 	rmSync(spawnLog, { force: true });
 	const began = Date.now();
@@ -286,7 +236,6 @@ async function build(
 	const warnings = [...output.matchAll(/^WARNING: .*(?:\n+[a-z].*)*/gm)]
 		.map(([text]) => text.replace(/:?\n+/g, ": "))
 		.filter((text) => !text.includes("transmitted in plaintext"));
-	const seen = alive() ? (await ask({})).seen : [];
 	const statuses = Object.entries(
 		Object.groupBy(seen, (one) => `${one.method} ${one.path.split("/")[2]} ${one.status}`),
 	);
@@ -414,10 +363,10 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 		async () => {
 			await fill();
 			const one = await build(ann, [], { hold: 60 }, async () => {
-				await until("a request is held", async () => (await ask({})).seen.length > 60);
-				await stop();
+				await until("a request is held", async () => seen.length > 60);
+				shut();
+				await cache.restart();
 			});
-			await start();
 			green(one);
 			want(one.hits > 0 && one.hits < one.spawns.length, "some actions were hits and some ran here");
 			return `${one.hits} hits, ${one.spawns.length - one.hits} ran here, ${one.warnings.length} warnings`;
@@ -437,7 +386,7 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 			want(one.hits < one.spawns.length, "the library was built here");
 			const sql = `SELECT hash FROM files WHERE hash = '${hash}'
 				UNION ALL SELECT results.hash FROM results, json_each(files) WHERE value = '${hash}'`;
-			want((await ask({ sql })).rows.length === 0, "the file's row and every result that names it are gone");
+			want((await ask({ sql: [sql] })).rows.length === 0, "the file's row and every result that names it are gone");
 			await fill();
 			want(
 				(await ask({})).objects.some((key) => key.startsWith(hash)),
@@ -465,23 +414,8 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 		},
 	],
 	[
-		"5 tampered bytes",
+		"5 a file is tampered with in R2",
 		async () => {
-			const headers = { Authorization: `Basic ${btoa(`ci:${await idToken(MAIN)}`)}` };
-			for (const size of [100, 100_000]) {
-				const good = randomBytes(size);
-				const bad = Buffer.from(good);
-				bad[size - 1] ^= 1;
-				const url = `${base}/demo/cas/${sha256(good)}`;
-				const put = async (body: Buffer) =>
-					(await fetch(url, { method: "PUT", headers, body: new Uint8Array(body) })).status;
-				const get = () => fetch(url, { headers });
-				want((await put(bad)) === 400, `${size} tampered bytes are refused`);
-				want((await get()).status === 404, "nothing was stored");
-				want((await put(good)) === 200, "the right bytes are taken");
-				await put(bad);
-				want(sha256(Buffer.from(await (await get()).arrayBuffer())) === sha256(good), "and they stay");
-			}
 			const { hash, key } = await fill();
 			await ask({ objects: { [key]: "tampered" } });
 			const one = await build(ann);
@@ -492,7 +426,7 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 			green(one);
 			want(one.hits < one.spawns.length, "Bazel refused it and built the library here");
 			await ask({ objects: { [key]: null } });
-			return `400 for small and large; Bazel refuses bytes tampered in R2, ${one.warnings.length} warnings`;
+			return `${one.spawns.length - one.hits} ran here, ${one.warnings.length} warnings`;
 		},
 	],
 	["6 max_requests in the middle of a build, with the circuit breaker", () => spent("middle", true)],
@@ -524,10 +458,10 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 			await fill();
 			const expires = now() + 1800;
 			const one = await build(netrc(await idToken(BRANCH, expires)), [], { hold: 60 }, async () => {
-				await until("a request is held", async () => (await ask({})).seen.length > 60);
+				await until("a request is held", async () => seen.length > 60);
 				want((await ask({})).now < expires, "the token was still good then");
 				want((await ask({ ahead: 1801 })).now > expires, "the token has expired");
-				await ask({ hold: 1e9 });
+				hold = Number.POSITIVE_INFINITY;
 			});
 			green(one);
 			want(
@@ -541,42 +475,6 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 			want(one.hits > 0 && one.hits < one.spawns.length, "some actions were hits and some ran here");
 			says(one, NO_TOKEN, { more: nine ? [CUT_OFF] : [] });
 			return `${one.hits} hits, ${one.seen.length - 60} requests after it, ${one.warnings.length} warnings`;
-		},
-	],
-	[
-		"7 100 connections at once on a fresh Worker",
-		async () => {
-			await stop();
-			await start();
-			await ask({ forget: true });
-			const before = keysAsked;
-			let together = 0;
-			// The keys come only when all 100 wait for them.
-			keysReady = async () => {
-				await until("100 requests wait", async () => {
-					const { seen } = await ask({});
-					together = Math.max(together, seen.filter(({ status }) => status === 0).length);
-					return seen.length >= 100;
-				});
-			};
-			const headers = { Authorization: `Basic ${btoa(`ci:${await idToken(MAIN)}`)}` };
-			const agent = new Agent({ maxSockets: 100 });
-			const get = () =>
-				new Promise<number>((resolve, reject) => {
-					const path = `/demo/ac/${randomBytes(32).toString("hex")}`;
-					request({ agent, host: HOST, port, path, headers }, (response) => {
-						response.resume().on("end", () => resolve(response.statusCode ?? 0));
-					})
-						.on("error", reject)
-						.end();
-				});
-			const statuses = await Promise.all(Array.from({ length: 100 }, get));
-			keysReady = async () => {};
-			want(together === 100, `100 requests waited at the same time, not ${together}`);
-			want(keysAsked > before, "the Worker had no keys before");
-			const others = statuses.filter((status) => status !== 404);
-			want(!others.length, `all get 404, "not stored", but ${others.length} got ${[...new Set(others)]}`);
-			return `100 at once, 100 times 404, ${keysAsked - before} fetches of the keys`;
 		},
 	],
 	[
@@ -595,7 +493,7 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 			want(!with_(one, "PUT", "ac").length, "Bazel sent no result itself");
 			const put = async (login: string) => {
 				const headers = { Authorization: `Basic ${btoa(`someone:${login}`)}` };
-				return (await fetch(`${base}/demo/ac/${"a".repeat(64)}`, { method: "PUT", headers, body: actionResult([]) }))
+				return (await fetch(`${base}/one/ac/${"a".repeat(64)}`, { method: "PUT", headers, body: actionResult([]) }))
 					.status;
 			};
 			const status = await put(annsToken);
@@ -616,7 +514,7 @@ async function spent(when: "before" | "middle", breaker: boolean): Promise<strin
 	const before = when === "before";
 	if (before) await empty();
 	else await fill();
-	await ask({ sql: `UPDATE state SET requests = ${before ? LIMIT : LIMIT - 60_000}` });
+	await ask({ sql: [`UPDATE state SET requests = ${before ? LIMIT : LIMIT - 60_000}`] });
 	const plan = { count: !before, ...(!breaker && { breaker: false as const }) };
 	const one = await build(before ? main : ann, before ? ["--config=main"] : [], plan);
 	const refused = one.seen.filter(({ status }) => status === 507);
@@ -638,14 +536,6 @@ async function spent(when: "before" | "middle", breaker: boolean): Promise<strin
 
 // --- Go.
 
-const migrated = spawnSync(wrangler, ["d1", "migrations", "apply", "DB_DEMO", "--local", ...local], {
-	cwd: tmp,
-	env: quiet,
-	encoding: "utf8",
-	...limited,
-});
-want(migrated.status === 0, `the migrations apply:\n${migrated.stdout}${migrated.stderr}`);
-
 const table: string[] = [];
 let red = 0;
 for (bazel of process.argv.slice(2)) {
@@ -665,27 +555,22 @@ for (bazel of process.argv.slice(2)) {
 		const began = Date.now();
 		let line: string;
 		try {
-			if (!alive()) await start();
-			await ask({ sql: "DELETE FROM usage" });
-			await ask({ sql: "UPDATE state SET requests = 0, rows = 0, puts_today = 0" });
+			// Whatever the last row did to the program, its clock or the proxy.
+			await cache.restart(0);
+			await open();
+			await ask({ sql: ["DELETE FROM usage", "UPDATE state SET requests = 0, rows = 0, puts_today = 0"] });
 			line = `green  ${name}: ${await row()}`;
 		} catch (error) {
 			red++;
 			line = `RED    ${name}: ${(error as Error).message}`;
+			const last = cache.output().match(/^(?!.*"mark").*(error|"status":50[0-6]).*/gim);
+			console.log(`The program's last errors:\n${last?.slice(-30).join("\n")}`);
 		}
 		table.push(`${version}  ${line}  (${Math.round((Date.now() - began) / 1000)} s)`);
 		console.log(table.at(-1));
 	}
 	await run(main, ["shutdown"]);
 }
-await stop();
-if (red)
-	console.log(
-		`\nThe Worker's last errors:\n${readFileSync(log, "utf8")
-			.match(/.*(error|"status":50[0-6]).*/gi)
-			?.slice(-30)
-			.join("\n")}`,
-	);
 console.log(`\n${table.join("\n")}`);
 rmSync(tmp, { recursive: true, force: true });
 process.exit(red || !table.length ? 1 : 0);

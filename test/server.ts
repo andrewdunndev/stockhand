@@ -1,7 +1,7 @@
 // Starts and stops the program under test, and stands in for GitLab. TARGET is the command to start, and is given
 // PORT, STATE (a folder that outlives a restart) and KEYS_URL.
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -141,9 +141,13 @@ export const sign = (
 		.setProtectedHeader({ alg: "RS256", kid: "k1", ...header })
 		.sign(key);
 
-export type Cache = Awaited<ReturnType<typeof start>>;
+const FOLDER = join(import.meta.dirname, "../migrations");
+/** The text of each migration, in order. */
+export const MIGRATIONS = readdirSync(FOLDER)
+	.sort()
+	.map((name) => readFileSync(join(FOLDER, name), "utf8"));
 
-/** The program, its log, its stores and GitLab's keys, all for one test file. */
+/** The program, its log, its stores and GitLab's keys, all for one test file. The stores have no tables yet. */
 export async function start() {
 	const state = temporary();
 	const good = (response: ServerResponse): unknown => response.end(keySet(jwk));

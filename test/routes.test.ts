@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import pkg from "../package.json" with { type: "json" };
 import type { Config } from "../src/config.ts";
 import { actionResult } from "./messages.ts";
+import { MIGRATIONS } from "./server.ts";
 import {
 	ACTION,
 	basic,
@@ -15,7 +16,6 @@ import {
 	FARM,
 	hashes,
 	large,
-	MIGRATIONS,
 	member,
 	OTHER,
 	person,
