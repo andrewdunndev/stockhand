@@ -15,9 +15,15 @@ const TARGET = process.env.TARGET ?? `node ${join(import.meta.dirname, "start.ts
 const running = new Set<ChildProcess>();
 /** With its process group, so that nothing it started goes on. Always as hard as a crash. */
 function kill(child: ChildProcess) {
-	if (running.delete(child)) process.kill(-(child.pid as number), "SIGKILL");
+	if (!running.delete(child)) return;
+	try {
+		process.kill(-(child.pid as number), "SIGKILL");
+	} catch {
+		// It has ended by itself.
+	}
 }
 process.on("exit", () => running.forEach(kill));
+process.on("SIGTERM", () => process.exit(1));
 
 export async function until<T>(what: string, look: () => Promise<T | undefined | false>, seconds = 60): Promise<T> {
 	for (const end = Date.now() + seconds * 1000; Date.now() < end; ) {
@@ -177,11 +183,12 @@ export async function start() {
 			await cache.lines();
 			read = program.lines.length;
 		},
-		/** A crash, and a new process with the same stores and settings. */
-		async restart() {
+		/** A crash, and a new process with the same stores and settings. Only here may the clock go back. */
+		async restart(ahead = plan.ahead) {
 			await program.stop();
-			read = 0;
+			plan.ahead = ahead;
 			await run();
+			await cache.forget();
 		},
 		async stop() {
 			await program.stop();

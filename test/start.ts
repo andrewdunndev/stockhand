@@ -16,25 +16,33 @@ export const QUIET = {
 	CLOUDFLARE_CF_FETCH_ENABLED: "false",
 };
 
-/** Writes the settings of a Worker with a pair of stores for each project. Returns the arguments that name them. */
-export function configure(folder: string, main: string, vars: object, projects = PROJECTS): string[] {
+/** Writes the settings of a Worker with stores for each project. Returns the arguments that name them. */
+export function configure(
+	folder: string,
+	main: string,
+	vars: object,
+	databases = PROJECTS,
+	buckets = databases,
+): string[] {
 	const shipped = JSON.parse(readFileSync(join(ROOT, "wrangler.jsonc"), "utf8"));
-	const names = projects.map((name) => [name, name.toUpperCase().replaceAll("-", "_")]);
+	const suffixed = (names: string[]) => names.map((name) => [name, name.toUpperCase().replaceAll("-", "_")]);
 	const config = {
 		...{ ...shipped, $schema: undefined, main, vars },
-		d1_databases: names.map(([name, suffix]) => ({
+		d1_databases: suffixed(databases).map(([name, suffix]) => ({
 			...{ binding: `DB_${suffix}`, database_name: name, database_id: name },
 			migrations_dir: join(ROOT, "migrations"),
 		})),
-		r2_buckets: names.map(([name, suffix]) => ({ binding: `BUCKET_${suffix}`, bucket_name: name })),
+		r2_buckets: suffixed(buckets).map(([name, suffix]) => ({ binding: `BUCKET_${suffix}`, bucket_name: name })),
 	};
 	const path = join(folder, "wrangler.json");
 	writeFileSync(path, JSON.stringify(config));
 	return ["--config", path, "--persist-to", join(folder, "stores")];
 }
 
-/** The arguments of a Worker that runs here. */
-export const dev = (port: string, args: string[]) => ["dev", "--local", "--ip", "127.0.0.1", "--port", port, ...args];
+/** The arguments of a Worker that runs here. Left alone, two that start together may take the same port for the inspector. */
+export const dev = (port: string, args: string[]) => {
+	return ["dev", "--local", "--ip", "127.0.0.1", "--port", port, "--inspector-port", "0", ...args];
+};
 
 if (import.meta.main) {
 	const { PORT = "8787", STATE = "", KEYS_URL, SOURCE = ROOT } = process.env;

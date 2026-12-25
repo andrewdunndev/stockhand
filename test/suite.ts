@@ -33,8 +33,8 @@ export const job = async (claims: object = {}, project = "one") =>
 const RUNNERS = { ann: 200, bob: 300, cid: 400 };
 type Member = keyof typeof RUNNERS;
 /** A main job on this member's runner. As GitLab sends it: the runner's ID is a number, all other IDs are strings. */
-export const member = (name: Member) =>
-	job({ job_id: `of ${name}`, runner_id: RUNNERS[name], runner_environment: "self-hosted" });
+export const member = (name: Member, project?: string) =>
+	job({ job_id: `of ${name}`, runner_id: RUNNERS[name], runner_environment: "self-hosted" }, project);
 export const FARM = Object.entries(RUNNERS).map(([member, runner]) => ({ member, runners: [runner] }));
 
 export const CI = { issuer: "https://gitlab.com", claims: { project_id: "42" }, access: "read" } as const;
@@ -72,6 +72,9 @@ export async function store(bytes: Uint8Array<ArrayBuffer>, sent?: Sent): Promis
 }
 export const bytes = async (response: Response) => new Uint8Array(await response.arrayBuffer());
 export const told = async (response: Response) => [response.status, await response.text()];
+/** Deletes objects behind the program's back. */
+export const lose = (keys: string[], project = "one") =>
+	cache.ask({ project, objects: Object.fromEntries(keys.map((key) => [key, null])) });
 export const tick = () => cache.ask({ tick: true });
 
 // --- What a test looks at.
@@ -89,9 +92,17 @@ export const age = (table: string, hash: string, days: number) =>
 export const invent = (hashes: string[], data: Uint8Array = text("")) =>
 	sql(`INSERT INTO files (hash, data, size, db, used)
 		SELECT value, x'${Buffer.from(data).toString("hex")}', 0, 500, ${DAYS} FROM json_each('${JSON.stringify(hashes)}')`);
+/** Begins a statement that has `printf('%064x', i)` from n, for i below `count`. A list would be too long for D1. */
+export const numbers = (count: number) =>
+	`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ${count})`;
 /** Who was counted for a request that was sampled. */
 export const counted = async (project = "one") =>
 	(await cache.ask({ project, sql: ["SELECT who FROM usage WHERE who <> '*'"] })).rows.map(({ who }) => who);
+/** Every row, to compare with later. */
+export const dump = (table: string) => sql(`SELECT * FROM ${table}`);
+/** The timer's last line about project one. */
+export const ran = async () =>
+	(await cache.lines()).findLast((line) => line.kind === "timer" && line.project === "one");
 /** The log's lines that say an error. */
 export const errors = async () => (await cache.lines()).filter((line) => line.error !== undefined);
 
@@ -130,7 +141,7 @@ beforeEach(async () => {
 	});
 	for (const project of PROJECTS) {
 		const { objects } = await cache.ask({ project, sql: [...DROP, ...MIGRATIONS] });
-		if (objects.length) await cache.ask({ project, objects: Object.fromEntries(objects.map((key) => [key, null])) });
+		if (objects.length) await lose(objects, project);
 	}
 	Object.assign(cache.gitlab, { answer: cache.gitlab.good, asked: 0 });
 	await cache.forget();
