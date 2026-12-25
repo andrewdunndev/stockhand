@@ -33,7 +33,6 @@ uuid = { version = "1.30.0", features = ["v4"] }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# The Worker is small enough to load at once, and so is this.
 [profile.release]
 lto = true
 codegen-units = 1
