@@ -11,8 +11,11 @@ publish.workspace = true
 [dependencies]
 stockhand-core.workspace = true
 stockhand-local.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [lints]

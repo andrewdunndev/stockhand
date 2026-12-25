@@ -1,0 +1,199 @@
+use std::convert::Infallible;
+use std::io::{self, ErrorKind};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Frame, Incoming, SizeHint};
+use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderName, HeaderValue};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde_json::json;
+use stockhand_core::Outside;
+use stockhand_core::app::{Head, Site, serve};
+use stockhand_core::cache::Body as Content;
+use stockhand_core::identity::Identify;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, copy, sink};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::time::{Sleep, sleep};
+use tokio_util::io::StreamReader;
+
+use crate::database::Shared;
+use crate::files::{BUFFER, Body, Files};
+
+/// More wait in the kernel's queue.
+const CONNECTIONS: usize = 512;
+/// For the next request's head. Longer than a proxy keeps an idle connection: an upload on one that was just closed is
+/// lost.
+const IDLE: Duration = Duration::from_secs(180);
+/// For the next piece of a request's body.
+const PIECE: Duration = Duration::from_secs(30);
+/// What is read of a body that nobody wants. A client that is still sending may never see its answer.
+const UNWANTED: u64 = 100_000_000;
+
+pub type Answer = Response<UnsyncBoxBody<Bytes, io::Error>>;
+
+/// Serves until it is dropped. Each request runs in a task of its own: it goes on when its client hangs up, and a panic
+/// costs only that request.
+pub async fn listen<F>(
+    listener: TcpListener,
+    out: impl Outside + Clone + Send + Sync + 'static,
+    answer: impl Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+) where
+    F: Future<Output = Answer> + Send + 'static,
+{
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(IDLE)
+        .max_buf_size(2 * BUFFER);
+    let connections = Arc::new(Semaphore::new(CONNECTIONS));
+    while let Ok(place) = Arc::clone(&connections).acquire_owned().await {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                let line = json!({ "kind": "server", "error": error.to_string() });
+                out.log(true, &line.to_string());
+                // It may be out of files, and would fail again at once.
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let (out, answer) = (out.clone(), answer.clone());
+        let service = service_fn(move |request| {
+            let task = tokio::spawn(answer(request));
+            let out = out.clone();
+            async move {
+                let answer = task.await.unwrap_or_else(|panic| {
+                    let line = json!({ "kind": "server", "error": panic.to_string() });
+                    out.log(true, &line.to_string());
+                    text(
+                        503,
+                        "the cache failed on this request, the reason is in the cache's log\n",
+                    )
+                });
+                Ok::<_, Infallible>(answer)
+            }
+        });
+        let connection = http.serve_connection(TokioIo::new(stream), service);
+        tokio::spawn(async move {
+            // It ends in an error when the client breaks it off, which is no news.
+            let _ = connection.await;
+            drop(place);
+        });
+    }
+}
+
+/// Lets the core answer one request.
+pub async fn respond(
+    site: &Site<Shared, Files>,
+    who: &impl Identify,
+    out: &impl Outside,
+    request: Request<Incoming>,
+) -> Answer {
+    let (parts, incoming) = request.into_parts();
+    let header = |name: HeaderName| {
+        // As one text if it was sent twice, which then is no login and no number.
+        let values = parts.headers.get_all(name).iter().map(HeaderValue::to_str);
+        let values: Vec<&str> = values.collect::<Result<_, _>>().ok()?;
+        (!values.is_empty()).then(|| values.join(", "))
+    };
+    let (login, length) = (header(AUTHORIZATION), header(CONTENT_LENGTH));
+    let head = Head {
+        method: parts.method.as_str(),
+        path: parts.uri.path(),
+        login: login.as_deref(),
+        length: length.as_deref(),
+    };
+    let mut body: Body = Box::new(Patient {
+        body: StreamReader::new(incoming.map_err(io::Error::other).into_data_stream()),
+        end: None,
+    });
+    let served = serve(site, head, &mut body, who, out).await;
+    // An error only means that the client has gone.
+    let _ = copy(&mut body.take(UNWANTED), &mut sink()).await;
+
+    let body = match served.body {
+        None => whole(vec![]),
+        Some(Content::Bytes(bytes)) => whole(bytes),
+        Some(Content::Stream(size, body)) => Reading {
+            body,
+            left: size as u64,
+            buffer: vec![0; BUFFER],
+        }
+        .boxed_unsync(),
+    };
+    let mut answer = Response::new(body);
+    *answer.status_mut() = status(served.status);
+    for (name, value) in served.headers {
+        if let (Ok(name), Ok(value)) = (name.parse::<HeaderName>(), value.parse()) {
+            answer.headers_mut().insert(name, value);
+        }
+    }
+    answer
+}
+
+pub fn text(code: u16, text: impl Into<String>) -> Answer {
+    let mut answer = Response::new(whole(text.into().into()));
+    *answer.status_mut() = status(code);
+    answer
+}
+fn status(code: u16) -> StatusCode {
+    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+fn whole(bytes: Vec<u8>) -> UnsyncBoxBody<Bytes, io::Error> {
+    Full::from(bytes).map_err(|never| match never {}).boxed_unsync()
+}
+
+/// The body of a request, which fails if its next piece takes too long.
+struct Patient<R> {
+    body: R,
+    /// Runs while a piece is waited for.
+    end: Option<Pin<Box<Sleep>>>,
+}
+impl<R: AsyncRead + Unpin> AsyncRead for Patient<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if let Poll::Ready(read) = Pin::new(&mut self.body).poll_read(cx, buffer) {
+            self.end = None;
+            return Poll::Ready(read);
+        }
+        let end = self.end.get_or_insert_with(|| Box::pin(sleep(PIECE)));
+        ready!(end.as_mut().poll(cx));
+        Poll::Ready(Err(ErrorKind::TimedOut.into()))
+    }
+}
+
+/// A file as the body of an answer. Its size is known, so the answer has a Content-Length.
+struct Reading {
+    body: Body,
+    left: u64,
+    buffer: Vec<u8>,
+}
+impl hyper::body::Body for Reading {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        let Reading { body, left, buffer } = &mut *self;
+        if *left == 0 {
+            return Poll::Ready(None);
+        }
+        let mut piece = ReadBuf::new(buffer);
+        ready!(Pin::new(body).poll_read(cx, &mut piece))?;
+        let piece = Bytes::copy_from_slice(piece.filled());
+        if piece.is_empty() {
+            return Poll::Ready(Some(Err(ErrorKind::UnexpectedEof.into())));
+        }
+        *left = left.saturating_sub(piece.len() as u64);
+        Poll::Ready(Some(Ok(Frame::data(piece))))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.left)
+    }
+}

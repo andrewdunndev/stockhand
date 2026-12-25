@@ -743,8 +743,11 @@ dependencies = [
 name = "stockhand-test"
 version = "0.2.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
  "rusqlite",
  "serde_json",
+ "sha2",
  "stockhand-core",
  "stockhand-local",
  "tokio",
