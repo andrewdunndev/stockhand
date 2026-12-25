@@ -12,7 +12,7 @@ use hyper::Request;
 use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use serde_json::json;
-use stockhand_core::app::{Defaults, Site, open};
+use stockhand_core::app::{Defaults, Site, open, tell_mistakes};
 use stockhand_core::identity::Gitlab;
 use stockhand_core::{Error, Outside, Result, failed};
 use tokio::net::TcpListener;
@@ -165,10 +165,12 @@ async fn run(settings: &Settings, world: World, site: Site<Shared, Files>) -> Re
         });
     }
     let listener = bind("listen", settings.listen).await?;
+    let who = Gitlab::new(world);
+    tell_mistakes(&site, &who, &world);
     let program = Arc::new(Program {
         world,
         site,
-        who: Gitlab::new(world),
+        who,
         metrics: Metrics::default(),
         room: Notify::new(),
     });

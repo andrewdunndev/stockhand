@@ -7,7 +7,7 @@ use crate::cache::{
     long_result, maintain, put_file, put_result, wants_room,
 };
 use crate::config::{self, Config};
-use crate::identity::{Access, Identify};
+use crate::identity::{Access, Gitlab, Identify};
 use crate::result::is_hash;
 use crate::usage::{self, Figures};
 use crate::{Blobs, Db, Error, Outside, Result};
@@ -21,6 +21,14 @@ pub struct Site<D, B> {
     pub host: Option<String>,
     /// By name, each with its stores or with what is wrong with its settings.
     pub projects: BTreeMap<String, Result<Opened<D, B>>>,
+}
+
+impl<D, B> Site<D, B> {
+    /// What a CI token for this project must be made for. From the settings: the request's host is the client's word.
+    fn audience(&self, project: &str) -> Option<String> {
+        let host = self.host.as_ref()?;
+        Some(format!("https://{host}/{project}"))
+    }
 }
 
 pub struct Opened<D, B> {
@@ -49,6 +57,24 @@ pub fn open<D, B>(name: &str, config: &Json, defaults: &Defaults, db: D, bucket:
         removed: config.removed.clone(),
     };
     Ok(Opened { config, project })
+}
+
+/// Logs every mistake in the projects' settings, for a program that reads them once.
+pub fn tell_mistakes<D, B, O: Outside>(site: &Site<D, B>, who: &Gitlab<O>, out: &impl Outside) {
+    for (name, opened) in &site.projects {
+        let checked = match opened {
+            Ok(opened) => match &opened.config.ci_rules {
+                // This one logs by itself.
+                Some(rules) => who.usable(rules, site.audience(name).as_deref()).map(|_| ()),
+                None => Ok(()),
+            },
+            Err(mistake) => Err(mistake.clone()),
+        };
+        if let Err(Error(error)) = checked {
+            let line = json!({ "project": name, "kind": "config", "error": error });
+            out.log(true, &line.to_string());
+        }
+    }
 }
 
 /// A request without its body.
@@ -227,8 +253,7 @@ async fn route<D: Db, B: Blobs, O: Outside>(
         return Ok(refused());
     };
     let Opened { config, project } = opened.as_ref().map_err(Error::clone)?;
-    // From the config: the request's host is the client's word.
-    let audience = site.host.as_ref().map(|host| format!("https://{host}/{name}"));
+    let audience = site.audience(name);
     let Some(identity) = who.identify(head.login, config, audience.as_deref()).await? else {
         return Ok(refused());
     };

@@ -137,12 +137,34 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 			expect((await fetch(`${first.base}/healthz`)).status).toBe(200);
 		});
 
+		it("logs every mistake in the projects' settings before anybody asks for them", async () => {
+			const rule = { ...ONE.ci_rules[0], issuer: "https://gitlab.example.com" };
+			const projects = { one: ONE, two: { max_byte: 1 }, three: { ci_rules: {} }, four: { ci_rules: [rule] } };
+			const config = ({ lines }: Program) => lines.filter(({ kind }) => kind === "config");
+			const mistake = (error: string, project = {}) => ({
+				...{ kind: "config", ...project },
+				error: expect.stringContaining(error),
+			});
+			expect(config(await run({ projects }))).toEqual([
+				mistake("CI is refused for https://cache.example.com/four: ci_rules: issuer must be"),
+				mistake("ci_rules must be a list", { project: "three" }),
+				mistake("project two: it has only the keys", { project: "two" }),
+			]);
+		});
+
+		it("says at start that CI needs a host", async () => {
+			const { lines } = await run({ host: undefined });
+			expect(lines.filter(({ kind }) => kind === "config")).toEqual([
+				{ kind: "config", error: "CI is refused for every project: set HOST to the cache's host name" },
+			]);
+		});
+
 		it("serves the other projects when one has a mistake", async () => {
 			const program = await run({ projects: { one: ONE, two: { ...ONE, max_byte: 1 } } });
 			expect((await fetch(`${program.base}/one/${PATH}`, ann)).status).toBe(404);
 			expect((await fetch(`${program.base}/two/${PATH}`, ann)).status).toBe(503);
 			expect((await fetch(`${program.base}/healthz`)).status).toBe(503);
-			const { error } = program.lines.find(({ project }) => project === "two") ?? {};
+			const { error } = program.lines.find(({ project, kind }) => project === "two" && kind === "cas") ?? {};
 			expect(error).toContain("project two: it has only the keys");
 			expect(command("health", file)).toEqual({ status: 1, text: expect.stringContaining("the cache failed") });
 		});

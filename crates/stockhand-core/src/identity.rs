@@ -98,14 +98,8 @@ impl<O: Outside> Gitlab<O> {
         }
     }
 
-    /// The only place that may answer `Access::Write`.
-    async fn identify_job(
-        &self,
-        token: &str,
-        rules: &Json,
-        config: &Config,
-        audience: Option<&str>,
-    ) -> Result<Option<Identity>> {
+    /// The rules, or None if a mistake refuses every job. The mistake is logged.
+    pub(crate) fn usable<'a>(&self, rules: &'a Json, audience: Option<&str>) -> Result<Option<&'a [Json]>> {
         let rules = rules.as_array().ok_or(Error("ci_rules must be a list".into()))?;
         let wrong = match audience {
             Some(_) => rules.iter().find_map(mistake),
@@ -119,6 +113,20 @@ impl<O: Outside> Gitlab<O> {
             }
             return Ok(None);
         }
+        Ok(Some(rules))
+    }
+
+    /// The only place that may answer `Access::Write`.
+    async fn identify_job(
+        &self,
+        token: &str,
+        rules: &Json,
+        config: &Config,
+        audience: Option<&str>,
+    ) -> Result<Option<Identity>> {
+        let Some(rules) = self.usable(rules, audience)? else {
+            return Ok(None);
+        };
         let Some(claims) = self.verify(token).await? else {
             return Ok(None);
         };
