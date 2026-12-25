@@ -150,6 +150,8 @@ interface Build {
 	spawns: Spawn[];
 	hits: number;
 	seen: Seen[];
+	/** To the program, if nothing stood between. */
+	connections: number;
 	seconds: number;
 }
 
@@ -198,6 +200,19 @@ const logged = ({ method, kind, hash, status, who }: Line): Seen => ({
 	...{ method: `${method}`, path: `/one/${kind}/${hash}`, status: Number(status), login: !!who, door: undefined },
 });
 
+/** Notes the client's port of every connection to the program that this machine knows. One that ended stays a minute. */
+function noteConnections(clients: Set<string>) {
+	const port = Number(new URL(cache.base()).port).toString(16).toUpperCase().padStart(4, "0");
+	for (const table of ["tcp", "tcp6"]) {
+		for (const line of readFileSync(`/proc/net/${table}`, "utf8").split("\n").slice(1)) {
+			const [here = "", there = ""] = [...line.matchAll(/[0-9A-F]:([0-9A-F]{4}) /g)].map(([, port]) => port);
+			// Either end may be listed. 0000 is the other end of the one that listens.
+			if (here === port && there !== "0000") clients.add(there);
+			if (there === port) clients.add(here);
+		}
+	}
+}
+
 interface Plan {
 	/** Let this many requests through and hold the others. */
 	hold?: number;
@@ -226,12 +241,16 @@ async function build(login: string, args: string[] = [], plan: Plan = {}, during
 	const began = Date.now();
 	const abandon = new AbortController();
 	const command = ["test", "//...", ...COMMON, `--execution_log_json_file=${spawnLog}`, ...args];
+	const clients = new Set<string>();
+	const watch = plan.straight ? setInterval(noteConnections, 100, clients) : undefined;
 	const both = [run(login, command, abandon.signal), during()] as const;
-	const [{ code, output }] = await Promise.all(both).catch(async (error) => {
-		abandon.abort();
-		await Promise.allSettled(both); // or it would go on into the next row
-		throw error;
-	});
+	const [{ code, output }] = await Promise.all(both)
+		.catch(async (error) => {
+			abandon.abort();
+			await Promise.allSettled(both); // or it would go on into the next row
+			throw error;
+		})
+		.finally(() => clearInterval(watch));
 	const seconds = Math.round((Date.now() - began) / 100) / 10;
 	if (plan.straight) {
 		want(!seen.length, "no request came through the proxy");
@@ -254,7 +273,7 @@ async function build(login: string, args: string[] = [], plan: Plan = {}, during
 	);
 	for (const line of new Set(warnings)) console.log(`  | ${line.slice(0, 700)}`);
 	if (code !== 0) console.log(output.slice(-4000).replace(/^/gm, "  | "));
-	return { code, output, warnings, spawns, hits, seen, seconds };
+	return { code, output, warnings, spawns, hits, seen, connections: clients.size, seconds };
 }
 
 const green = (one: Build) => want(one.code === 0, `the build is green, not ${one.code}`);
@@ -311,22 +330,6 @@ function says(one: Build, reason: string, { more = [] as string[], listed = fals
 	const expected = [...more, ...(listed ? [] : [`WARNING: Remote Cache: ${reason}`])].sort().join("\n");
 	const others = one.warnings.filter((text) => !isList(text));
 	want(others.sort().join("\n") === expected, `Bazel warns:\n${expected}\nand not:\n${others.join("\n")}`);
-}
-
-/** How many connections to the program this machine still knows. It forgets one that has ended after a minute. */
-function connections(): number {
-	const port = Number(new URL(cache.base()).port).toString(16).toUpperCase().padStart(4, "0");
-	const clients = new Set<string>();
-	for (const table of ["tcp", "tcp6"]) {
-		for (const line of readFileSync(`/proc/net/${table}`, "utf8").split("\n").slice(1)) {
-			const [here = "", there = ""] = [...line.matchAll(/[0-9A-F]:([0-9A-F]{4}) /g)].map(([, port]) => port);
-			// The other end, whichever of the two is listed. 0000 is the one that listens.
-			if (here === port) clients.add(there);
-			if (there === port) clients.add(here);
-		}
-	}
-	clients.delete("0000");
-	return clients.size;
 }
 
 // --- The rows. Each returns its numbers.
@@ -539,7 +542,7 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 			await empty();
 			const first = await build(main, ["--config=main"], { straight: true });
 			green(first);
-			const used = connections();
+			const used = first.connections;
 			want(used > 0 && used * 2 < first.seen.length, `${first.seen.length} requests share ${used} connections`);
 			want(first.hits === 0, "the first build ran every action itself");
 			want(with_(first, "PUT", "ac", 200).length === first.spawns.length, "it stored a result for each");
