@@ -8,7 +8,7 @@ import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { actionResult } from "../messages.ts";
-import { MAIN, MIGRATIONS, sign, start, until } from "../server.ts";
+import { type Line, MAIN, MIGRATIONS, sign, start, until } from "../server.ts";
 
 const ROOT = join(import.meta.dirname, "../..");
 const HOST = "127.0.0.1";
@@ -126,14 +126,11 @@ async function empty() {
 
 const workspace = join(tmp, "workspace");
 const bazelrc = join(tmp, "bazelrc");
-const lines = /```\n(build --remote_cache=.*?)```/s.exec(readFileSync(join(ROOT, "README.md"), "utf8"))?.[1];
+const lines: string =
+	/```\n(build --remote_cache=.*?)```/s.exec(readFileSync(join(ROOT, "README.md"), "utf8"))?.[1] ?? "";
 want(lines, "the README has the .bazelrc lines");
 const BREAKER = /.*--experimental_circuit_breaker_strategy=failure\n/;
 want(BREAKER.test(lines), "they have the circuit breaker");
-const flags = lines.replace("https://cache.example.com/my-app", `${base}/one`);
-writeFileSync(bazelrc, flags);
-// The flag has no value for "off".
-writeFileSync(`${bazelrc}-no-breaker`, flags.replace(BREAKER, ""));
 // Bazel's own words once the breaker has cut the cache off.
 const CUT_OFF = "WARNING: Remote Cache: Call not executed due to a high failure rate.";
 
@@ -162,15 +159,10 @@ let outputBase = "";
 let nine = true;
 
 /** Ends when Bazel does. Kills it when `abandon` says so, or after 5 minutes. */
-function run(
-	login: string,
-	args: string[],
-	rc = bazelrc,
-	abandon?: AbortSignal,
-): Promise<{ code: number | null; output: string }> {
+function run(login: string, args: string[], abandon?: AbortSignal): Promise<{ code: number | null; output: string }> {
 	const child = spawn(
 		bazel,
-		[`--output_base=${outputBase}`, "--nohome_rc", "--nosystem_rc", `--bazelrc=${rc}`, ...args],
+		[`--output_base=${outputBase}`, "--nohome_rc", "--nosystem_rc", `--bazelrc=${bazelrc}`, ...args],
 		{
 			...as,
 			cwd: workspace,
@@ -201,33 +193,50 @@ function run(
 
 const COMMON = ["--color=no", "--curses=no", "--lockfile_mode=off", `--repository_cache=${join(tmp, "repos")}`];
 
+/** A request as the program's log has it. */
+const logged = ({ method, kind, hash, status, who }: Line): Seen => ({
+	...{ method: `${method}`, path: `/one/${kind}/${hash}`, status: Number(status), login: !!who, door: undefined },
+});
+
 interface Plan {
 	/** Let this many requests through and hold the others. */
 	hold?: number;
 	/** Count each request as 1,000, not one in 1,000. */
 	count?: boolean;
 	breaker?: false;
+	/** Without the proxy, which opens a new connection to the program for each request. */
+	straight?: true;
 }
 /** Builds and tests everything, with every output forgotten first. */
 async function build(login: string, args: string[] = [], plan: Plan = {}, during = async () => {}): Promise<Build> {
+	// The breaker's flag has no value for "off".
+	const flags = plan.breaker === false ? lines.replace(BREAKER, "") : lines;
+	writeFileSync(
+		bazelrc,
+		flags.replace("https://cache.example.com/my-app", `${plan.straight ? cache.base() : base}/one`),
+	);
 	const cleaned = await run(login, ["clean"]);
 	want(cleaned.code === 0, `bazel clean works:\n${cleaned.output}`);
 	await ask({ chance: plan.count ? 0 : 1 });
 	hold = plan.hold ?? Number.POSITIVE_INFINITY;
 	seen = [];
+	if (plan.straight) await cache.forget();
 	const spawnLog = join(tmp, "spawns.json");
 	rmSync(spawnLog, { force: true });
 	const began = Date.now();
-	const rc = plan.breaker === false ? `${bazelrc}-no-breaker` : bazelrc;
 	const abandon = new AbortController();
 	const command = ["test", "//...", ...COMMON, `--execution_log_json_file=${spawnLog}`, ...args];
-	const both = [run(login, command, rc, abandon.signal), during()] as const;
+	const both = [run(login, command, abandon.signal), during()] as const;
 	const [{ code, output }] = await Promise.all(both).catch(async (error) => {
 		abandon.abort();
 		await Promise.allSettled(both); // or it would go on into the next row
 		throw error;
 	});
 	const seconds = Math.round((Date.now() - began) / 100) / 10;
+	if (plan.straight) {
+		want(!seen.length, "no request came through the proxy");
+		seen = (await cache.lines()).filter(({ hash }) => hash).map(logged);
+	}
 	want(existsSync(spawnLog), `Bazel ran actions:\n${output.slice(-6000)}`);
 	const spawns = (JSON.parse(`[${readFileSync(spawnLog, "utf8").replace(/^\}\s*\{/gm, "},{")}]`) as Spawn[]).filter(
 		(one) => one.remoteCacheable,
@@ -302,6 +311,22 @@ function says(one: Build, reason: string, { more = [] as string[], listed = fals
 	const expected = [...more, ...(listed ? [] : [`WARNING: Remote Cache: ${reason}`])].sort().join("\n");
 	const others = one.warnings.filter((text) => !isList(text));
 	want(others.sort().join("\n") === expected, `Bazel warns:\n${expected}\nand not:\n${others.join("\n")}`);
+}
+
+/** How many connections to the program this machine still knows. It forgets one that has ended after a minute. */
+function connections(): number {
+	const port = Number(new URL(cache.base()).port).toString(16).toUpperCase().padStart(4, "0");
+	const clients = new Set<string>();
+	for (const table of ["tcp", "tcp6"]) {
+		for (const line of readFileSync(`/proc/net/${table}`, "utf8").split("\n").slice(1)) {
+			const [here = "", there = ""] = [...line.matchAll(/[0-9A-F]:([0-9A-F]{4}) /g)].map(([, port]) => port);
+			// The other end, whichever of the two is listed. 0000 is the one that listens.
+			if (here === port) clients.add(there);
+			if (there === port) clients.add(here);
+		}
+	}
+	clients.delete("0000");
+	return clients.size;
 }
 
 // --- The rows. Each returns its numbers.
@@ -505,6 +530,31 @@ const rows: [name: string, run: () => Promise<string>, only9?: string][] = [
 			want(reasons(one).length <= 1, "one warning at most");
 			says(one, READ_ONLY, { listed: !nine });
 			return `${puts.length} uploads and a result refused, ${one.warnings.length} warnings`;
+		},
+	],
+	[
+		// Every other row has the proxy between them, and that keeps no connection to the program.
+		"10 straight: nothing stands between Bazel and the program",
+		async () => {
+			await empty();
+			const first = await build(main, ["--config=main"], { straight: true });
+			green(first);
+			const used = connections();
+			want(used > 0 && used * 2 < first.seen.length, `${first.seen.length} requests share ${used} connections`);
+			want(first.hits === 0, "the first build ran every action itself");
+			want(with_(first, "PUT", "ac", 200).length === first.spawns.length, "it stored a result for each");
+			const second = await build(ann, [], { straight: true });
+			green(second);
+			want(second.hits === first.spawns.length, "every action of the second is a hit");
+			want(with_(second, "GET", "cas", 200).length > 0, "it got files");
+			want(!first.warnings.length && !second.warnings.length, "no warning");
+			await empty();
+			const third = await build(ann, ["--remote_upload_local_results=true"], { straight: true, breaker: false });
+			green(third);
+			const puts = with_(third, "PUT", "cas");
+			want(puts.length > 0 && puts.every(({ status }) => status === 403), "every upload got 403");
+			says(third, READ_ONLY, { listed: !nine });
+			return `${first.seen.length} requests over ${used} connections, ${second.hits} hits, ${puts.length} uploads refused`;
 		},
 	],
 ];
