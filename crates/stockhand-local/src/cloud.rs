@@ -1,6 +1,7 @@
 use std::error::Error as StdError;
 use std::io::{self, ErrorKind};
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -37,7 +38,7 @@ const WORDS: u64 = 4096;
 /// For all bytes of an answer: so many seconds, and one more for each `PACE` bytes. A cloud that trickles must not hold
 /// a place for ever.
 const WHOLE: u64 = 60;
-const PACE: u64 = 32 * 1024;
+pub const PACE: u64 = 32 * 1024;
 const AGENT: &str = concat!("stockhand/", env!("CARGO_PKG_VERSION"));
 
 /// The secret value of the `x-door` header, for a rule in front of the cloud. Its `Debug` text does not show it.
@@ -78,6 +79,7 @@ pub struct Http {
     /// Without a slash at its end.
     address: String,
     door: Option<Door>,
+    received: Arc<AtomicU64>,
 }
 
 impl Http {
@@ -100,7 +102,13 @@ impl Http {
             client,
             address: address.trim_end_matches('/').into(),
             door,
+            received: Arc::default(),
         })
+    }
+
+    /// Counts the bytes of all results and files that have come.
+    pub fn received(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.received)
     }
 }
 
@@ -175,6 +183,7 @@ impl Upstream for Http {
             most,
             end,
             flaw: flaw.clone(),
+            received: self.received(),
         };
         (Box::new(bounded), flaw)
     }
@@ -189,6 +198,7 @@ struct Bounded {
     most: u64,
     end: Pin<Box<Sleep>>,
     flaw: Flaw,
+    received: Arc<AtomicU64>,
 }
 impl AsyncRead for Bounded {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
@@ -203,6 +213,7 @@ impl AsyncRead for Bounded {
             Poll::Ready(Ok(())) => {
                 let length = (buffer.filled().len() - before) as u64;
                 self.count += length;
+                self.received.fetch_add(length, Relaxed);
                 if self.count > self.most {
                     format!("more than {} bytes", self.most)
                 } else if length == 0 && self.count < self.least {

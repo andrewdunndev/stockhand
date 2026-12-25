@@ -39,8 +39,10 @@ export interface Fault {
 	close?: "head" | "body";
 	/** Milliseconds before the head. */
 	wait?: number;
-	/** Milliseconds between two bytes of the body. */
+	/** Milliseconds between two pieces of the body. */
 	trickle?: number;
+	/** The bytes of a piece, else one. */
+	piece?: number;
 }
 
 /** The epoch that the proxy's own answers have if they are to look like the Worker's. */
@@ -102,14 +104,14 @@ export async function startCloud() {
 		return promise;
 	}
 
-	async function give(outgoing: ServerResponse, body: Buffer, { stall, close, trickle }: Fault) {
+	async function give(outgoing: ServerResponse, body: Buffer, { stall, close, trickle, piece = 1 }: Fault) {
 		if (stall || close) {
 			outgoing.write(body.subarray(0, body.length / 2), () => close && outgoing.destroy());
 			return;
 		}
 		if (trickle !== undefined) {
-			for (const byte of body) {
-				outgoing.write(Buffer.of(byte));
+			for (let at = 0; at < body.length; at += piece) {
+				outgoing.write(body.subarray(at, at + piece));
 				await new Promise((resolve) => setTimeout(resolve, trickle));
 			}
 			return void outgoing.end();

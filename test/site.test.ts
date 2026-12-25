@@ -572,6 +572,21 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			expect(asked()).toEqual([]);
 		});
 
+		it("is not away while a large file comes over a slow line", async () => {
+			const [body, other] = ["x".repeat(1_000_000), await share("y")];
+			const key = await share("x", [body]);
+			cloud.fail({ path: sha256(body), trickle: 1000, piece: 100_000 });
+			for (const [status, seconds] of await Promise.all(Array.from({ length: 4 }, () => timed(key)))) {
+				expect(status).toBe(404);
+				expect(seconds).toBeGreaterThan(7.5);
+			}
+			expect(await look(other)).toBe(200);
+			await until("it is there", async () => (await held("results")).includes(key), 15);
+			asked();
+			expect(await look(key)).toBe(200);
+			expect(asked()).toEqual([]);
+		});
+
 		it("leaves what is held for 7 days", async () => {
 			const key = await share("x");
 			await look(key);
