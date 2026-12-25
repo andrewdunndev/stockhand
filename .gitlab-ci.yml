@@ -163,7 +163,8 @@ rust-build:
       - dist/
     expire_in: 1 week
 
-# The suite against the static program. Two blocks are about D1's bill, and worker.test.ts about the shipped Worker.
+# The suite against the static program, and local.test.ts against the one that ships. Two blocks are about D1's bill,
+# and worker.test.ts about the shipped Worker.
 rust-test:
   extends: [.node, .rust-rules]
   stage: test
@@ -171,6 +172,7 @@ rust-test:
   timeout: 15 minutes
   variables:
     TARGET: $CI_PROJECT_DIR/dist/stockhand-test
+    LOCAL: $CI_PROJECT_DIR/dist/stockhand
     WITHOUT: d1-bill
   script:
     - npx vitest run --project http $(ls test/*.test.ts | grep -v worker)

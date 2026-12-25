@@ -66,6 +66,8 @@ export interface Program {
 	/** Every JSON object that it wrote on a line of its own. */
 	lines: Line[];
 	stop: () => Promise<void>;
+	/** Asks it to end. Returns its exit code. */
+	end: () => Promise<number | null>;
 }
 
 /** Runs a server until it answers. */
@@ -111,7 +113,13 @@ export async function launch(command: string[], port: number, env: Record<string
 			),
 		);
 	};
-	return { base, output: () => output, lines, stop };
+	const end = async () => {
+		child.kill("SIGTERM");
+		await until("the program ends", async () => child.exitCode !== null || child.signalCode !== null, 15);
+		running.delete(child);
+		return child.exitCode;
+	};
+	return { base, output: () => output, lines, stop, end };
 }
 
 // --- GitLab's stand-in: a key made here, and the key set.
