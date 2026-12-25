@@ -267,12 +267,18 @@ mod an_answer_from_before_the_last_change_of_the_epoch {
 #[test]
 fn an_epoch_that_comes_back_makes_no_older_answer_count() {
     let bench = bench(b"a");
-    assert_eq!(bench.get(OTHER), 200);
-    let stores = bench.stores.clone();
+    assert_eq!(bench.get(ACTION), 200);
+    bench.stores.sql("UPDATE results SET asked = asked - 1", &[]);
+    // A miss: of a result, `Word::note` would see the same.
+    let result = bench.cloud.result.take();
+    let other = bench.clone();
     bench.cloud.meanwhile.replace(Some(Box::new(move || {
-        stores.sql("UPDATE cloud SET changes = changes + 2", &[]);
+        other.stores.sql("UPDATE cloud SET changes = changes + 2", &[]);
+        other.cloud.result.replace(result.clone());
     })));
-    assert_eq!([bench.get(ACTION), bench.get(ACTION)], [404, 200]);
+    bench.get(ACTION);
+    assert_eq!(bench.stores.sql("SELECT hash FROM results", &[]), [[ACTION.into()]]);
+    assert_eq!(bench.get(ACTION), 200, "the miss is not remembered");
 }
 
 #[test]
