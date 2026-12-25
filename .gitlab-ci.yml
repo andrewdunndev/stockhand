@@ -15,6 +15,7 @@ stages:
   - test
   - verdict
   - automerge-gate
+  - package
   - release
 
 include:
@@ -31,23 +32,51 @@ include:
   - component: gitlab.com/dunn.dev/pipeline/rust-lint@6.3.0
     inputs:
       job_name: rust-lint
-      clippy_args: "--workspace --all-targets -- -D warnings"
+      clippy_args: "--workspace --all-targets --all-features -- -D warnings"
+  - component: gitlab.com/dunn.dev/pipeline/rust-release-binary@6.3.0
+    inputs:
+      binary_name: stockhand
+      package_name: stockhand
+  - component: gitlab.com/dunn.dev/pipeline/rust-sbom@6.3.0
+    inputs:
+      package_name: stockhand
+  - component: gitlab.com/dunn.dev/pipeline/slsa-attest@6.3.0
+  - component: gitlab.com/dunn.dev/pipeline/container-image@6.3.0
+    inputs:
+      stage: package
+      from_artifacts: true
+      tag_pipeline: true
+      publish_at_root: true
+      promote_later: true
+  - component: gitlab.com/dunn.dev/pipeline/container-sbom@6.3.0
+    inputs:
+      container_image: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}"
+      package_name: stockhand
+  - component: gitlab.com/dunn.dev/pipeline/container-promote@6.3.0
+    inputs:
+      stage: release
   - component: gitlab.com/dunn.dev/pipeline/release-create@6.3.0
     inputs:
       package_name: stockhand
-      binary_job: test
   - component: gitlab.com/dunn.dev/pipeline/github-release@6.3.0
     inputs:
       github_repo: andrewdunndev/stockhand
 
-# A release is the tag and its message, once every check has passed. It has no files.
-create-release:
-  needs: [tag-version, lint, typecheck, test, real-bazel]
-upload-release-assets:
-  rules:
-    - when: never
+# One static program, for the machines that we have. The image holds the same file.
+package:
+  # Or the programs of rust-build would be released too: every job after this one takes all of dist/.
+  dependencies: []
+  parallel:
+    matrix:
+      - TARGET: x86_64-unknown-linux-musl
+        ASSET_SUFFIX: linux-amd64
+        BUILD_CMD: cargo-zigbuild
 
-# package.json, the changelog and the README's clone command name the version.
+# The signing waits for every check, and the release for the signed image.
+create-release:
+  needs: [promote-image]
+
+# These name the version.
 tag-version:
   stage: lint
   image: registry.gitlab.com/dunn.dev/pipeline/ci:5
@@ -56,6 +85,7 @@ tag-version:
   script:
     - v="${CI_COMMIT_TAG#v}"
     - jq -e --arg v "$v" '.version == $v' package.json
+    - grep -qxF "version = \"$v\"" Cargo.toml
     - grep -qxF "## $v" CHANGELOG.md
     - grep -qF -- "git clone --branch v$v " README.md
 
@@ -112,11 +142,16 @@ test:
 .rust-rules:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      variables:
+        RACE_SEEDS: "500"
     - if: $CI_COMMIT_TAG
+      variables:
+        RACE_SEEDS: "500"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
         - .gitlab-ci.yml
         - Cargo.*
+        - Containerfile
         - crates/**/*
         - migrations/*
         - rust-toolchain.toml
@@ -136,6 +171,8 @@ rust-build:
   variables:
     CARGO_HOME: $CI_PROJECT_DIR/.cargo
     TARGET: x86_64-unknown-linux-musl
+    RACE_SEEDS: "100"
+    RACE_STEPS: "2000"
   cache:
     - key:
         files: [Cargo.lock]
@@ -152,7 +189,7 @@ rust-build:
   script:
     # The Worker will use the same core.
     - cargo check --locked -p stockhand-core --target wasm32-unknown-unknown
-    - cargo zigbuild --locked --release --workspace --target "$TARGET"
+    - cargo-zigbuild build --locked --release --workspace --target "$TARGET"
     - mkdir -p dist
     - cp "target/$TARGET/release/stockhand" "target/$TARGET/release/stockhand-test" dist/
     # A program that needs a loader would not start on an empty image.
@@ -160,13 +197,14 @@ rust-build:
     - dist/stockhand --version
     # On this machine's own target, since a test needs no static program.
     - cargo test --locked -p stockhand-test
+    - cargo run --locked -p stockhand-test --bin race --features small -- "$RACE_SEEDS" "$RACE_STEPS"
   artifacts:
     paths:
       - dist/
     expire_in: 1 week
 
-# The suite against the static program, and local.test.ts against the one that ships. Two blocks are about D1's bill,
-# and worker.test.ts about the shipped Worker.
+# The suite against the static program, and local.test.ts against the one that ships. One case is about D1's bill, and
+# worker.test.ts about the shipped Worker.
 rust-test:
   extends: [.node, .rust-rules]
   stage: test
@@ -179,6 +217,68 @@ rust-test:
   script:
     - npx vitest run --project http $(ls test/*.test.ts | grep -v worker)
     - node test/kill.ts
+
+# Breaks one rule of the Rust core at a time: a test must notice.
+rust-probes:
+  extends: .rust-rules
+  stage: test
+  needs: []
+  image: registry.gitlab.com/dunn.dev/pipeline/ci-rust:5
+  timeout: 40 minutes
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo
+    npm_config_cache: $CI_PROJECT_DIR/.npm
+    WRANGLER_SEND_METRICS: "false"
+    MISE_YES: "1"
+    RACE_SEEDS: "500"
+    RACE_STEPS: "2000"
+  cache:
+    - key:
+        files: [Cargo.lock]
+        prefix: cargo-registry
+      paths:
+        - .cargo/registry/cache
+        - .cargo/registry/index
+      policy: pull
+    - key:
+        files:
+          - package-lock.json
+      paths:
+        - .npm/
+      policy: pull
+  script:
+    - mise install node
+    - mise exec node -- npm ci --ignore-scripts --prefer-offline
+    - mise exec node -- node test/probe.ts rust
+
+# The image starts without a shell or a loader, and is the version it says. For a tag it is the pushed one, before it
+# is signed; else it is built here from the program of rust-build, as the release will.
+image-check:
+  extends: .rust-rules
+  stage: package
+  image: quay.io/buildah/stable:v1.46.1-immutable@sha256:12132e724a8a5c7e6970c3fced03f3db6c8077d9afa08803df274df4cf3de846
+  needs:
+    - job: build-image
+      optional: true
+    - job: rust-build
+  variables:
+    BUILDAH_ISOLATION: chroot
+  script:
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        version="${CI_COMMIT_TAG#v}"
+        image="$CONTAINER_IMAGE_NAME@$CONTAINER_IMAGE_DIGEST"
+        printf '%s' "$CI_REGISTRY_PASSWORD" | buildah login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+      else
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+        image=localhost/stockhand
+        cp dist/stockhand dist/stockhand-linux-amd64
+        buildah build --build-arg "VERSION=$version" -t "$image" .
+      fi
+    - box=$(buildah from "$image")
+    - root=$(buildah mount "$box")
+    - test "$(chroot --userspec=65532:65532 "$root" /stockhand --version)" = "stockhand $version"
+    - test "$(buildah inspect --type image --format '{{.OCIv1.Config.User}}' "$image")" = 65532:65532
 
 # The Worker under `wrangler dev`, met by the newest Bazel and by the last 8.x.
 real-bazel:
