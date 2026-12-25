@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use stockhand_core::lock;
-use stockhand_core::upstream::Flaw;
+use stockhand_core::upstream::{Failure, Flaw};
 use tokio::io::{AsyncRead, ReadBuf, empty};
 use tokio::sync::mpsc::{Receiver, channel};
 use tokio::time::{Instant, Sleep, sleep};
@@ -202,7 +202,7 @@ impl Copied {
 
     fn poll_piece(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Some(piece) = ready!(self.pieces.poll_recv(cx)) else {
-            self.flaw.note("the upload has no copy".into());
+            self.flaw.note(Failure::Client("the upload has no copy".into()));
             return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
         };
         self.ended = piece.is_empty();

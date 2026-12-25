@@ -14,15 +14,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::cloud::{Http, PACE};
+use crate::cloud::{ENOUGH, Http};
 use crate::database::Shared;
 use crate::files::{Body, Files};
 use crate::upload::{PATIENCE, Upload};
 
 /// How long a lookup waits for the cloud. Bazel gives up after the 10 s of `--remote_timeout`.
 const LOOKUP: Duration = Duration::from_secs(8);
-/// So many bytes in that time, for all lookups and uploads together, show that the line is slow and the cloud is not.
-const ENOUGH: u64 = LOOKUP.as_secs() * PACE;
 /// And then for its own store.
 const LAST: Duration = Duration::from_secs(1);
 /// So many questions at once, and so many files.

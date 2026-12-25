@@ -588,6 +588,38 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			expect(asked()).toEqual([]);
 		});
 
+		it("is not to blame for a time-out while much comes over a slow line", async () => {
+			const [body, other] = ["x".repeat(1_400_000), await share("y")];
+			const key = await share("x", [body]);
+			const heads = ["a", "b", "c"].map(sha256);
+			const texts = ["d", "e", "f"].map(sha256);
+			const pieces = [];
+			for (const name of ["g", "h", "i"]) pieces.push(await share(name));
+			const slow = { path: sha256(body), trickle: 1000, piece: 100_000 };
+			const stalled = heads.map((path): Fault => ({ path, stall: "head" }));
+			cloud.fail(
+				slow,
+				...stalled,
+				...texts.map((path): Fault => ({ path, answer: { status: 507, headers: EPOCH, body: "full" }, trickle: 4000 })),
+				...["g", "h", "i"].map((name): Fault => ({ path: sha256(`a file of ${name}`), stall: "body" })),
+			);
+			const large = look(key);
+			await arrived(2);
+			const all = await Promise.all([...heads, ...texts, ...pieces].map((key) => look(key)));
+			expect(all).toEqual(Array(9).fill(404));
+			const fills = async () => (await errors()).filter((error) => /broke off: timed out$/.test(error));
+			await until("the pieces are given up", async () => (await fills()).length === 3, 10);
+			expect(await look(other)).toBe(200);
+			await large;
+
+			// With nothing else on the line, 3 such heads are enough.
+			await until("it is there", async () => (await held("results")).includes(key), 15);
+			await later(60);
+			cloud.fail(...stalled);
+			await Promise.all(heads.map((key) => look(key)));
+			expect(await errors()).toContainEqual(expect.stringMatching(/^cloud: the cloud is away, .* in time$/));
+		}, 60_000);
+
 		describe("during uploads", () => {
 			const names = [1, 2, 3, 4].map((i) => `result ${i}`);
 			let client: AbortController;

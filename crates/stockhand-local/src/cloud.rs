@@ -38,7 +38,10 @@ const WORDS: u64 = 4096;
 /// For all bytes of an answer: so many seconds, and one more for each `PACE` bytes. A cloud that trickles must not hold
 /// a place for ever.
 const WHOLE: u64 = 60;
-pub const PACE: u64 = 32 * 1024;
+const PACE: u64 = 32 * 1024;
+/// So many bytes while someone waits in vain, for all lookups and uploads together, show that the line is slow and the
+/// cloud is not.
+pub const ENOUGH: u64 = 256 * 1024;
 /// So much of an upload may still lie in the buffers of this machine. A cloud that takes nothing leaves it there.
 const UNSENT: u64 = 512 * 1024;
 const AGENT: &str = concat!("stockhand/", env!("CARGO_PKG_VERSION"));
@@ -63,6 +66,15 @@ impl Door {
             ));
         }
         Ok(Door(secret(value)?))
+    }
+}
+
+/// For who has waited in vain since `before`, when so many bytes had moved.
+fn late(moved: &AtomicU64, before: u64, why: String) -> Failure {
+    if moved.load(Relaxed) - before < ENOUGH {
+        Failure::Cloud(why)
+    } else {
+        Failure::Line(why)
     }
 }
 
@@ -131,7 +143,7 @@ impl Upstream for Http {
             request = request.header("x-door", value);
         }
         let turn = Arc::new(Mutex::new(Turn {
-            cloud: Some((Instant::now(), HEAD)),
+            cloud: Some((Instant::now(), HEAD, self.moved.load(Relaxed))),
             client: None,
             sent: 0,
         }));
@@ -145,11 +157,10 @@ impl Upstream for Http {
         };
         let mut sent = pin!(self.client.request(request.map_err(failed)?));
         let answer = loop {
-            let left = lock(&turn)
-                .cloud
-                .map_or(HEAD, |(since, limit)| limit.saturating_sub(since.elapsed()));
-            if left.is_zero() {
-                return Err(Failure::Cloud("it did not answer in time".into()));
+            let waiting = lock(&turn).cloud;
+            let left = waiting.map_or(HEAD, |(since, limit, _)| limit.saturating_sub(since.elapsed()));
+            if let Some((.., before)) = waiting.filter(|_| left.is_zero()) {
+                return Err(late(&self.moved, before, "it did not answer in time".into()));
             }
             // Its turn may have begun anew meanwhile.
             if let Ok(answer) = timeout(left, sent.as_mut()).await {
@@ -173,11 +184,18 @@ impl Upstream for Http {
         let mut body = patient(body, PIECE);
         let mut words = vec![];
         if status != 200 {
+            let before = self.moved.load(Relaxed);
             let mut some = (&mut body).take(WORDS);
             // One that trickles must not take for ever.
             let read = timeout(PIECE, some.read_to_end(&mut words)).await;
             let read = read.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()));
-            read.map_err(|error| Error(format!("its answer {status} broke off: {error}")))?;
+            read.map_err(|error| {
+                let why = format!("its answer {status} broke off: {error}");
+                match error.kind() {
+                    ErrorKind::TimedOut => late(&self.moved, before, why),
+                    _ => Failure::Cloud(why),
+                }
+            })?;
         }
         Ok(Reply {
             status,
@@ -204,6 +222,8 @@ impl Upstream for Http {
             least,
             most,
             end,
+            began: self.moved.load(Relaxed),
+            waiting: None,
             flaw: flaw.clone(),
             moved: self.moved(),
         };
@@ -219,6 +239,9 @@ struct Bounded {
     least: u64,
     most: u64,
     end: Pin<Box<Sleep>>,
+    /// What `moved` was at the beginning, and since the next piece is waited for.
+    began: u64,
+    waiting: Option<u64>,
     flaw: Flaw,
     moved: Arc<AtomicU64>,
 }
@@ -228,18 +251,29 @@ impl AsyncRead for Bounded {
         let wrong = match Pin::new(&mut self.body).poll_read(cx, buffer) {
             // Only here, or a slow disk would count as a slow cloud.
             Poll::Pending => match self.end.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => "the bytes came too slowly".into(),
+                Poll::Pending => {
+                    let now = self.moved.load(Relaxed);
+                    self.waiting.get_or_insert(now);
+                    return Poll::Pending;
+                }
+                Poll::Ready(()) => late(&self.moved, self.began, "the bytes came too slowly".into()),
             },
-            Poll::Ready(Err(error)) => format!("the bytes broke off: {error}"),
+            Poll::Ready(Err(error)) => {
+                let why = format!("the bytes broke off: {error}");
+                match self.waiting.filter(|_| error.kind() == ErrorKind::TimedOut) {
+                    Some(before) => late(&self.moved, before, why),
+                    None => Failure::Cloud(why),
+                }
+            }
             Poll::Ready(Ok(())) => {
+                self.waiting = None;
                 let length = (buffer.filled().len() - before) as u64;
                 self.count += length;
                 self.moved.fetch_add(length, Relaxed);
                 if self.count > self.most {
-                    format!("more than {} bytes", self.most)
+                    Failure::Cloud(format!("more than {} bytes", self.most))
                 } else if length == 0 && self.count < self.least {
-                    format!("{} bytes and not {}", self.count, self.least)
+                    Failure::Cloud(format!("{} bytes and not {}", self.count, self.least))
                 } else {
                     return Poll::Ready(Ok(()));
                 }
@@ -247,8 +281,9 @@ impl AsyncRead for Bounded {
         };
         // A read that fails gives no bytes.
         buffer.set_filled(before);
-        self.flaw.note(wrong.clone());
-        Poll::Ready(Err(io::Error::other(wrong)))
+        let error = io::Error::other(wrong.why());
+        self.flaw.note(wrong);
+        Poll::Ready(Err(error))
     }
 }
 
@@ -264,9 +299,9 @@ fn reasons(error: &dyn StdError) -> String {
 
 /// Whom a request waits for.
 struct Turn {
-    /// Since when the cloud is to act, and how long it may take. None while the uploading client is waited for, which has a
-    /// limit of its own.
-    cloud: Option<(Instant, Duration)>,
+    /// Since when the cloud is to act, how long it may take, and what `moved` was then. None while the uploading client is
+    /// waited for, which has a limit of its own.
+    cloud: Option<(Instant, Duration, u64)>,
     /// Why the client's bytes have ended too early.
     client: Option<String>,
     /// The bytes of the upload that have left for the cloud.
@@ -286,7 +321,6 @@ impl hyper::body::Body for Sending {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let polled = Pin::new(&mut self.body).poll_frame(cx);
         let mut turn = lock(&self.turn);
-        turn.cloud = polled.is_ready().then(|| (Instant::now(), UPLOAD));
         match &polled {
             Poll::Ready(Some(Err(error))) => turn.client = Some(error.to_string()),
             Poll::Ready(Some(Ok(frame))) => {
@@ -296,6 +330,8 @@ impl hyper::body::Body for Sending {
             }
             _ => {}
         }
+        let waiting = || (Instant::now(), UPLOAD, self.moved.load(Relaxed));
+        turn.cloud = polled.is_ready().then(waiting);
         drop(turn);
         polled
     }

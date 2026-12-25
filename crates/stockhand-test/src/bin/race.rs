@@ -565,7 +565,7 @@ impl Upstream for Line {
     fn bounded(&self, body: Vec<u8>, least: u64, most: u64) -> (Vec<u8>, Flaw) {
         let flaw = Flaw::default();
         if !(least..=most).contains(&(body.len() as u64)) {
-            flaw.note("another size".into());
+            flaw.note(Failure::Cloud("another size".into()));
         }
         (body, flaw)
     }

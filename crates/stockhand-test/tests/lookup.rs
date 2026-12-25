@@ -60,7 +60,7 @@ impl Upstream for Line {
     fn bounded(&self, body: Vec<u8>, least: u64, most: u64) -> (Vec<u8>, Flaw) {
         let flaw = Flaw::default();
         if !(least..=most).contains(&(body.len() as u64)) {
-            flaw.note("another size".into());
+            flaw.note(Failure::Cloud("another size".into()));
         }
         (body, flaw)
     }
@@ -478,7 +478,7 @@ mod the_bytes_of_an_answer {
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use std::time::Duration;
-    use stockhand_local::cloud::Http;
+    use stockhand_local::cloud::{ENOUGH, Http};
     use stockhand_local::files::Body;
     use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
     use tokio::time::{Instant, Sleep, sleep};
@@ -514,9 +514,23 @@ mod the_bytes_of_an_answer {
             let trickle = Trickle(Box::pin(sleep(Duration::ZERO)));
             let (mut body, flaw) = bounded(Box::new(trickle), 1_000_000);
             assert!(body.read_to_end(&mut vec![]).await.is_err());
-            assert_eq!(flaw.take().unwrap(), "the bytes came too slowly");
+            assert_eq!(flaw.take().unwrap().why(), "the bytes came too slowly");
             assert_eq!(start.elapsed().as_secs(), 60 + 1_000_000 / 32_768);
         });
+    }
+
+    #[test]
+    fn that_come_too_slowly_are_the_clouds_fault_only_if_little_else_has_moved() {
+        for (others, blamed) in [(ENOUGH - 1000, true), (ENOUGH, false)] {
+            run(async {
+                let http = Http::new("http://127.0.0.1", None).unwrap();
+                let trickle = Trickle(Box::pin(sleep(Duration::ZERO)));
+                let (mut body, flaw) = http.bounded(Box::new(trickle), 1000, 1000);
+                http.moved().fetch_add(others, std::sync::atomic::Ordering::Relaxed);
+                assert!(body.read_to_end(&mut vec![]).await.is_err());
+                assert_eq!(matches!(flaw.take(), Some(Failure::Cloud(_))), blamed);
+            });
+        }
     }
 
     #[test]

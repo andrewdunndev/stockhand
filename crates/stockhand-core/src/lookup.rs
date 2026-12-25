@@ -15,7 +15,7 @@ use crate::cache::{
 pub use crate::result::Digest;
 use crate::result::{Malformed, Read, read_result};
 use crate::sql::sql;
-use crate::upstream::{Ask, Cloud, Meaning, Reply, Said, Upstream};
+use crate::upstream::{Ask, Cloud, Failure, Meaning, Reply, Said, Upstream};
 use crate::{Blobs, Db, Error, Outside, Result, Stmt, lock};
 
 /// Milliseconds after which a site asks the cloud whether the epoch is still the same.
@@ -440,11 +440,11 @@ impl<U: Upstream> Lookups<U> {
         drop(body);
         let body = match read {
             Ok(body) => body,
-            Err(Error(error)) => return done(self.broken(lookup, "the result", &flaw.take().unwrap_or(error))),
+            Err(error) => return done(self.broken(lookup, "the result", &flaw.take().unwrap_or(error.into()))),
         };
         let named = match read_result(&body) {
             Ok(named) => named,
-            Err(Malformed(why)) => return done(self.broken(lookup, "the result", why)),
+            Err(Malformed(why)) => return done(self.broken(lookup, "the result", &Failure::Cloud(why.into()))),
         };
         let word = Word {
             day: seen.day,
@@ -641,13 +641,13 @@ impl<U: Upstream> Lookups<U> {
         let (mut body, flaw) = self.cloud.bounded(body, *size, *size);
         let put = put_file(&mut p, hash, *size as i64, &mut body).await;
         // Whatever the store made of it, the cloud is to blame.
-        if let Some(why) = flaw.take() {
-            return Ok(self.broken(lookup, &what, &why));
+        if let Some(failure) = flaw.take() {
+            return Ok(self.broken(lookup, &what, &failure));
         }
         let answer = put?;
         Ok(match answer.status {
             200 => Outcome::Settled,
-            400 => self.broken(lookup, &what, &answer.outcome),
+            400 => self.broken(lookup, &what, &Failure::Cloud(answer.outcome.into())),
             _ => {
                 self.close(lookup);
                 Outcome::Unsure
@@ -656,8 +656,9 @@ impl<U: Upstream> Lookups<U> {
     }
 
     /// What came was not what the cloud had promised.
-    fn broken<D, B, O: Outside>(&self, lookup: &Lookup<D, B, O>, what: &str, why: &str) -> Outcome {
-        self.cloud.broken(why, &lookup.out);
+    fn broken<D, B, O: Outside>(&self, lookup: &Lookup<D, B, O>, what: &str, failure: &Failure) -> Outcome {
+        self.cloud.broken(failure, &lookup.out);
+        let why = failure.why();
         lookup.failed(&format!("the cloud did not give {what} as it must be: {why}"))
     }
 

@@ -46,12 +46,20 @@ pub struct Reply<S> {
 /// Why there is no answer.
 pub enum Failure {
     Cloud(String),
+    /// The time ran out while much else moved. So the line is slow, and the cloud may be well.
+    Line(String),
     /// The bytes of the upload did not come to their end. That says nothing about the cloud.
     Client(String),
 }
 impl From<Error> for Failure {
     fn from(Error(why): Error) -> Self {
         Failure::Cloud(why)
+    }
+}
+impl Failure {
+    pub fn why(&self) -> &str {
+        let (Failure::Cloud(why) | Failure::Line(why) | Failure::Client(why)) = self;
+        why
     }
 }
 
@@ -68,12 +76,12 @@ pub trait Upstream {
 /// What was wrong with the bytes that the cloud gave, if anything. The store that read them cannot tell its own errors
 /// from the cloud's.
 #[derive(Clone, Default)]
-pub struct Flaw(Arc<Mutex<Option<String>>>);
+pub struct Flaw(Arc<Mutex<Option<Failure>>>);
 impl Flaw {
-    pub fn note(&self, why: String) {
-        lock(&self.0).get_or_insert(why);
+    pub fn note(&self, failure: Failure) {
+        lock(&self.0).get_or_insert(failure);
     }
-    pub fn take(&self) -> Option<String> {
+    pub fn take(&self) -> Option<Failure> {
         lock(&self.0).take()
     }
 }
@@ -222,16 +230,19 @@ impl<U: Upstream> Cloud<U> {
             };
             *lock(&self.counts).entry(sent).or_default() += 1;
         };
-        let bad = |why: String| {
+        let bad = |failure: Failure| {
             count(None);
-            self.broken(&why, out);
-            Said::Bad(why)
+            self.broken(&failure, out);
+            Said::Bad(failure.why().into())
         };
         let (meaning, mut reply) = match sent.map(|reply| (meaning(upload, &reply), reply)) {
             Ok((Some(meaning), reply)) => (meaning, reply),
-            Ok((None, reply)) => return bad(format!("it answered {}, and not as the cache does", reply.status)),
-            Err(Failure::Cloud(why)) => return bad(why),
+            Ok((None, reply)) => {
+                let why = format!("it answered {}, and not as the cache does", reply.status);
+                return bad(Failure::Cloud(why));
+            }
             Err(Failure::Client(why)) => return Said::Broken(why),
+            Err(failure) => return bad(failure),
         };
         count(Some(reply.status));
         let mut trouble = lock(&self.trouble);
@@ -274,9 +285,11 @@ impl<U: Upstream> Cloud<U> {
         self.upstream.bounded(body, least, most)
     }
 
-    /// Notes a bad answer. One whose bytes were too few, too many or wrong is one after all.
-    pub fn broken(&self, why: &str, out: &impl Outside) {
-        if lock(&self.trouble).bad(out.now()) {
+    /// Notes a bad answer if the cloud is to blame. One whose bytes were too few, too many or wrong is one after all.
+    pub fn broken(&self, failure: &Failure, out: &impl Outside) {
+        if let Failure::Cloud(why) = failure
+            && lock(&self.trouble).bad(out.now())
+        {
             left(why, out);
         }
     }

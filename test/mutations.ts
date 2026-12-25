@@ -400,18 +400,15 @@ export const siteProbes: Record<string, Edit[]> = {
 		],
 		["\nfn secret(", `${GULLIBLE}\nfn secret(`],
 	],
-	"the head of an answer has no time limit": [["if left.is_zero() {", "if false {"]],
-	"an upload has no more time than a lookup": [["(Instant::now(), UPLOAD)", "(Instant::now(), HEAD)"]],
+	"the head of an answer has no time limit": [["waiting.filter(|_| left.is_zero())", "waiting.filter(|_| false)"]],
+	"an upload has no more time than a lookup": [["(Instant::now(), UPLOAD, ", "(Instant::now(), HEAD, "]],
 	"the text of a refusal has no time limit": [["timeout(PIECE, some.read", "timeout(100 * PIECE, some.read"]],
 	"the next piece of an answer has no time limit": [["patient(body, PIECE)", "patient(body, Duration::MAX)"]],
 	"an upload may stand still for minutes": [
 		["const UPLOAD: Duration = Duration::from_secs(30);", "const UPLOAD: Duration = Duration::from_secs(300);"],
 	],
 	"an upload that waits for its client counts as a slow cloud": [
-		[
-			"turn.cloud = polled.is_ready().then(|| (Instant::now(), UPLOAD));",
-			"if polled.is_ready() {\n turn.cloud = Some((Instant::now(), UPLOAD));\n }",
-		],
+		["turn.cloud = polled.is_ready().then(waiting);", "if polled.is_ready() {\n turn.cloud = Some(waiting());\n }"],
 	],
 	"a client that breaks off counts as a bad cloud": [
 		["Some(why) => Failure::Client(why),", "Some(why) => Failure::Cloud(why),"],
@@ -461,7 +458,7 @@ export const siteProbes: Record<string, Edit[]> = {
 	"a copy that breaks off is an error of the disk": [["Err(_) if flaw.take().is_some() => {}", ""]],
 	"the copy ends when the upload does, whatever came of it": [
 		[
-			'            self.flaw.note("the upload has no copy".into());\n            return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));\n',
+			'            self.flaw.note(Failure::Client("the upload has no copy".into()));\n            return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));\n',
 			"            self.ended = true;\n            return Poll::Ready(Ok(()));\n",
 		],
 	],
@@ -543,9 +540,9 @@ export const lookupProbes: Record<string, Edit[]> = {
 	"a slow disk counts as a slow cloud": [
 		[
 			"let wrong = match Pin::new(&mut self.body).poll_read(cx, buffer) {",
-			`let late = self.end.as_mut().poll(cx).is_ready();
+			`let over = self.end.as_mut().poll(cx).is_ready();
 			let wrong = match Pin::new(&mut self.body).poll_read(cx, buffer) {
-				_ if late => "late".into(),`,
+				_ if over => Failure::Cloud("late".into()),`,
 		],
 	],
 	"a result is stored before its files": [
@@ -596,6 +593,19 @@ export const lookupProbes: Record<string, Edit[]> = {
 	"a late lookup is not counted": [["cloud.looked_up(false, visit.out);", ""]],
 	"a late lookup counts though much has come": [["asked.is_some() && moved < ENOUGH", "asked.is_some()"]],
 	"a cloud that trickles is not away": [["asked.is_some() && moved < ENOUGH", "asked.is_some() && moved == 0"]],
+	"a head that is late counts though much has come": [
+		['late(&self.moved, before, "it did', 'late(&AtomicU64::new(before), before, "it did'],
+	],
+	"a refusal whose text is late counts though much has come": [
+		["ErrorKind::TimedOut => late(&self.moved, before, why),", "ErrorKind::TimedOut => Failure::Cloud(why),"],
+	],
+	"a piece that is late counts though much has come": [
+		["Some(before) => late(&self.moved, before, why),", "Some(_) => Failure::Cloud(why),"],
+	],
+	"a file that takes too long counts though much has come": [
+		["late(&self.moved, self.began, ", "late(&AtomicU64::new(self.began), self.began, "],
+	],
+	"no time-out counts": [["moved.load(Relaxed) - before < ENOUGH {", "moved.load(Relaxed) < before {"]],
 	"what the cloud takes of an upload does not count": [
 		["self.moved.fetch_add(turn.sent.saturating_sub(UNSENT) - before, Relaxed);", "let _ = before;"],
 	],
@@ -620,7 +630,7 @@ export const lookupProbes: Record<string, Edit[]> = {
 	"its own disk counts as a bad cloud": [
 		[
 			"        let answer = put?;\n",
-			'        let answer = match put {\n Ok(answer) => answer,\n Err(_) => {\n for _ in 0..3 {\n self.cloud.broken("the disk", p.out);\n }\n return Ok(Outcome::Unsure);\n }\n };\n',
+			'        let answer = match put {\n Ok(answer) => answer,\n Err(_) => {\n for _ in 0..3 {\n self.cloud.broken(&Failure::Cloud("the disk".into()), p.out);\n }\n return Ok(Outcome::Unsure);\n }\n };\n',
 		],
 	],
 };
