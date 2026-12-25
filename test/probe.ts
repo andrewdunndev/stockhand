@@ -2,7 +2,8 @@
 // mutations.ts those over HTTP or the scripted ones, and the breaker's own for each of its. A test must notice
 // every time. `node test/probe.ts rust` does it to the Rust program, and with the race's mutations too, which for the
 // Worker are in race.test.ts. RACE_SEEDS and RACE_STEPS are as there. `node test/probe.ts rust site` runs only the
-// probes about a site in front of a cloud, with their own tests.
+// probes about a site in front of a cloud, and `rust lookup` those about its lookups, each kind with its own tests.
+// One more word runs only the probes with that in their names.
 import { spawn } from "node:child_process";
 import {
 	cpSync,
@@ -21,6 +22,7 @@ import {
 	apply,
 	breakerProbes,
 	type Edit,
+	lookupProbes,
 	mutations,
 	otherProbes,
 	probes,
@@ -32,7 +34,7 @@ import {
 /** So many copies are tested side by side, each with one simulator. */
 const TOGETHER = 3;
 const RUST = process.argv[2] === "rust";
-const SITE = RUST && process.argv[3] === "site";
+const ONLY = RUST ? process.argv[3] : undefined;
 const ROOT = join(import.meta.dirname, "..");
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "probe-")));
 process.on("exit", () => rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
@@ -98,7 +100,7 @@ interface Report {
 // about their settings, nor those of a site, which has probes of its own.
 const files = readdirSync(import.meta.dirname).filter(
 	(name) =>
-		name.endsWith(".test.ts") && !["cloud.test.ts", "local.test.ts", "sql.test.ts", "worker.test.ts"].includes(name),
+		name.endsWith(".test.ts") && !["cloud", "local", "site", "sql", "worker"].includes(name.replace(".test.ts", "")),
 );
 const suite = files.map((name) => `test/${name}`);
 const http = (change?: (copy: string) => void) => vitest("http", suite, change);
@@ -106,8 +108,12 @@ const inside = (change?: (copy: string) => void) => vitest("inside", ["test/scri
 
 type Job = [name: string, run: (worker: number) => Promise<string[]>, green?: true];
 
+/** What a site has beside the suite: a file of cases in Rust, and one over HTTP. */
+const own = { site: ["upstream", "test/cloud.test.ts"], lookup: ["lookup", "test/site.test.ts"] };
+type Test = "race" | "scripted" | "http" | keyof typeof own;
+
 /** Builds a changed program, and gives it to the race, to the scripted cases, to the suite or to the tests of a site. */
-async function rust(worker: number, test: "race" | "scripted" | "http" | "site", name?: string, edits: Edit[] = []) {
+async function rust(worker: number, test: Test, name?: string, edits: Edit[] = []) {
 	// One folder for each worker, so that what does not change is built once.
 	const copy = join(tmp, `rust-${worker}`);
 	rmSync(copy, { recursive: true, force: true });
@@ -134,16 +140,18 @@ async function rust(worker: number, test: "race" | "scripted" | "http" | "site",
 			scripted: ["--tests"],
 			http: ["--bin", "stockhand-test"],
 			site: ["--bin", "stockhand-test", "--test", "upstream"],
+			lookup: ["--bin", "stockhand-test", "--test", "lookup"],
 		}[test],
 	);
 	if (code) throw new Error(`it does not build:\n${output.slice(-3000)}`);
 	const env = { TARGET: join(target, "debug/stockhand-test"), WITHOUT: "d1-bill" };
 	if (test === "http") return vitest("http", suite, undefined, env);
 	if (test !== "race") {
-		const { code, output } = await cargo("test", "--test", test === "site" ? "upstream" : test);
+		const [cases, file] = test === "scripted" ? [test] : own[test];
+		const { code, output } = await cargo("test", "--test", cases);
 		const failed = [...output.matchAll(/^test (.*) \.\.\. FAILED$/gm)].map((one) => one[1]);
 		if (!code !== !failed.length) throw new Error(`exit ${code}:\n${output.slice(-3000)}`);
-		return test === "site" && !failed.length ? vitest("http", ["test/cloud.test.ts"], undefined, env) : failed;
+		return file && !failed.length ? vitest("http", [file], undefined, env) : failed;
 	}
 	const { RACE_SEEDS = "40", RACE_STEPS = "1000" } = process.env;
 	// It ends with the first seed that notices, as in race.test.ts.
@@ -167,10 +175,11 @@ async function breaker(name: string): Promise<string[]> {
 
 const all = { ...otherProbes };
 for (const [name, edits] of Object.entries(probes)) all[name] = { file: "cache.ts", edits };
-const ofSite: Job[] = [
-	["the source as it is, as a site", (worker) => rust(worker, "site"), true],
-	...Object.entries(siteProbes).map(([name, edits]): Job => [name, (worker) => rust(worker, "site", name, edits)]),
+const about = (test: Test, probes: Record<string, Edit[]>): Job[] => [
+	[`the source as it is, ${test}`, (worker) => rust(worker, test), true],
+	...Object.entries(probes).map(([name, edits]): Job => [name, (worker) => rust(worker, test, name, edits)]),
 ];
+const alone: Record<string, Job[]> = { site: about("site", siteProbes), lookup: about("lookup", lookupProbes) };
 const jobs: Job[] = RUST
 	? [
 			["the source as it is, over HTTP", (worker) => rust(worker, "http"), true],
@@ -183,7 +192,7 @@ const jobs: Job[] = RUST
 					(worker) => rust(worker, scripted.has(name) ? "scripted" : "http", name, edits),
 				],
 			),
-			...ofSite,
+			...Object.values(alone).flat(),
 		]
 	: [
 			["the source as it is, over HTTP", () => http(), true],
@@ -202,7 +211,8 @@ const jobs: Job[] = RUST
 		];
 
 const wrong: string[] = [];
-const next = (SITE ? ofSite : jobs).values();
+const some = process.argv[4] ?? "";
+const next = (ONLY ? alone[ONLY] : jobs).filter(([name, , green]) => green || name.includes(some)).values();
 async function work(_: unknown, worker: number) {
 	for (const [name, run, green = false] of next) {
 		const began = Date.now();

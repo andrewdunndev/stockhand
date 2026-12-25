@@ -26,8 +26,11 @@ export interface Seen {
 
 /** What the proxy does instead of handing on what the Worker says. */
 export interface Fault {
+	/** Only to requests whose path ends so, and only to those with this login. */
+	path?: string;
+	login?: string;
 	/** Answers this itself, and does not ask the Worker. */
-	answer?: { status: number; headers?: OutgoingHttpHeaders; body?: string };
+	answer?: { status: number; headers?: OutgoingHttpHeaders; body?: string | Uint8Array };
 	/** Makes another body of the answer's: a shorter, a longer or a wrong one. */
 	change?: (body: Buffer) => Buffer;
 	/** Sends nothing more, but keeps the connection: before the head, or after half of the body. */
@@ -46,7 +49,7 @@ export const EPOCH = { "X-Stockhand-Epoch": "e1" };
 export async function startCloud() {
 	const worker = await start(WORKER);
 	const seen: Seen[] = [];
-	let fault: Fault = {};
+	let faults: Fault[] = [];
 
 	const proxy = createServer(async (incoming, outgoing) => {
 		const chunks: Buffer[] = [];
@@ -57,7 +60,11 @@ export async function startCloud() {
 		}
 		const sent = Buffer.concat(chunks);
 		const { method = "", url: path = "", headers } = incoming;
-		const now = fault;
+		const now =
+			faults.find((fault) => {
+				const { path: end = "", login = headers.authorization } = fault;
+				return path.endsWith(end) && login === headers.authorization;
+			}) ?? {};
 		seen.push({ method, path, headers, bytes: sent.length });
 		if (now.stall === "head") return;
 		if (now.close === "head") return void outgoing.destroy();
@@ -116,8 +123,9 @@ export async function startCloud() {
 		url: `http://${HOST}:${(proxy.address() as AddressInfo).port}`,
 		/** Every request in the order it arrived, once it was there as a whole. */
 		seen,
-		fail(next: Fault) {
-			fault = next;
+		/** From now on. The first that fits a request holds. */
+		fail(...next: Fault[]) {
+			faults = next;
 		},
 		async stop() {
 			proxy.close();
