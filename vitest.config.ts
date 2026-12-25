@@ -8,6 +8,8 @@ const inside = ["test/race.test.ts", "test/scripted.test.ts"];
 
 export default defineConfig({
 	test: {
+		// Each file starts a simulator.
+		maxWorkers: 3,
 		projects: [
 			{
 				test: {
@@ -19,8 +21,7 @@ export default defineConfig({
 				},
 			},
 			{
-				// The cache does not know that PROBE changes the source.
-				test: { name: "inside", include: inside, fsModuleCache: !process.env.PROBE },
+				test: { name: "inside", include: inside },
 				plugins: [
 					mutate(),
 					cloudflareTest({

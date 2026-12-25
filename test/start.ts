@@ -1,5 +1,4 @@
 // Runs test/worker.ts for the suite, on PORT, with its stores in STATE and GitLab's keys at KEYS_URL.
-// SOURCE names a changed copy of this repository to run instead.
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,8 +44,8 @@ export const dev = (port: string, args: string[]) => {
 };
 
 if (import.meta.main) {
-	const { PORT = "8787", STATE = "", KEYS_URL, SOURCE = ROOT } = process.env;
-	const args = dev(PORT, configure(STATE, join(SOURCE, "test/worker.ts"), { KEYS_URL }));
+	const { PORT = "8787", STATE = "", KEYS_URL } = process.env;
+	const args = dev(PORT, configure(STATE, join(import.meta.dirname, "worker.ts"), { KEYS_URL }));
 	const child = spawn(WRANGLER, args, {
 		cwd: STATE,
 		env: { ...process.env, ...QUIET },

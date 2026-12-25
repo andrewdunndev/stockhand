@@ -200,6 +200,12 @@ export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
 	},
 };
 
+/** The probes that only the scripted cases notice. Those over HTTP notice all the others. */
+export const scripted = new Set([
+	"a lost object's row goes before a result that names it",
+	"a result that was not compared is confirmed",
+]);
+
 /** Each breaks one rule of breaker/stockhand-breaker. test/breaker.ts must notice every one. */
 export const breakerProbes: Record<string, Edit[]> = {
 	"the bound for 5 minutes is not looked at": [["recent > MAX_5_MINUTES || ", ""]],
@@ -268,7 +274,7 @@ export function apply(name: string, code: string, edits: Edit[]): string {
 	return mutated;
 }
 
-/** Serves `src/*.ts?mutate=<name>` as a second copy of the source, scaled down and with that mutation. The plain copy gets the one named in PROBE. */
+/** Serves `src/*.ts?mutate=<name>` as a second copy of the source, scaled down and with that mutation. */
 export function mutate(): Plugin {
 	return {
 		name: "mutate",
@@ -276,11 +282,7 @@ export function mutate(): Plugin {
 		transform(code, id) {
 			const [path, query] = id.split("?");
 			const name = new URLSearchParams(query).get("mutate");
-			if (name === null) {
-				const probe = process.env.PROBE ?? "";
-				const { file, edits } = otherProbes[probe] ?? { file: "cache.ts", edits: probes[probe] ?? [] };
-				return path.endsWith(`/src/${file}`) ? apply(probe, code, edits) : undefined;
-			}
+			if (name === null) return;
 			if (!path.endsWith("/src/cache.ts")) {
 				return code.replace(/(from "\.\/\w+)"/g, `$1.ts?mutate=${encodeURIComponent(name)}"`);
 			}
