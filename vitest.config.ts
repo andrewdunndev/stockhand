@@ -4,7 +4,7 @@ import { mutate } from "./test/mutations.ts";
 
 const migrations = await readD1Migrations("./migrations");
 // These run inside the Workers runtime. All others are plain Node, and ask a running program.
-const inside = ["test/race.test.ts", "test/app.test.ts"];
+const inside = ["test/race.test.ts", "test/scripted.test.ts"];
 
 export default defineConfig({
 	test: {
@@ -32,8 +32,8 @@ export default defineConfig({
 								RACE_SEEDS: Number(process.env.RACE_SEEDS ?? 40),
 								RACE_STEPS: Number(process.env.RACE_STEPS ?? 1000),
 							},
-							d1Databases: ["DB_ONE", "DB_TWO", "DB_NEW", "DB_OLD", "RACE_DB_ONE", "RACE_DB_TWO"],
-							r2Buckets: ["BUCKET_ONE", "BUCKET_TWO"],
+							d1Databases: ["DB_ONE", "RACE_DB_ONE", "RACE_DB_TWO"],
+							r2Buckets: ["BUCKET_ONE"],
 						},
 					}),
 				],
