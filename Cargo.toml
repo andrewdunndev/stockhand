@@ -1,0 +1,40 @@
+[workspace]
+members = ["crates/stockhand-core", "crates/stockhand-local", "crates/stockhand-test"]
+# The test crate and its features stay out of a release build.
+default-members = ["crates/stockhand-local"]
+resolver = "3"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT"
+repository = "https://gitlab.com/dunn.dev/stockhand"
+publish = false
+
+[workspace.dependencies]
+stockhand-core = { path = "crates/stockhand-core" }
+stockhand-local = { path = "crates/stockhand-local" }
+base64 = "0.23.1"
+getrandom = "0.4.4"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+rsa = { version = "0.10.0", default-features = false }
+rusqlite = { version = "0.44.0", features = ["bundled", "functions", "limits"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["fs", "io-util", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+uuid = { version = "1.30.0", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# The Worker is small enough to load at once, and so is this.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,44 @@
+[package]
+name = "stockhand-local"
+description = "The cache as one program, with SQLite and files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "stockhand"
+path = "src/main.rs"
+
+[dependencies]
+stockhand-core.workspace = true
+getrandom.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+
+# A panic costs a request, so nothing here may bring one. The test crate has no such list.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+expect_used = "forbid"
+indexing_slicing = "forbid"
+panic = "forbid"
+print_stderr = "forbid"
+print_stdout = "forbid"
+string_slice = "forbid"
+todo = "forbid"
+unimplemented = "forbid"
+unreachable = "forbid"
+unwrap_used = "forbid"

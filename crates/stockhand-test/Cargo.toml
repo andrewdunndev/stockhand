@@ -1,0 +1,19 @@
+[package]
+name = "stockhand-test"
+description = "The program under test, with a test's hands on it. Never shipped."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stockhand-core.workspace = true
+stockhand-local.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

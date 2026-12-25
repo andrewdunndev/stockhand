@@ -28,6 +28,10 @@ include:
     inputs:
       stage: automerge-gate
       required-checks: "osv"
+  - component: gitlab.com/dunn.dev/pipeline/rust-lint@6.3.0
+    inputs:
+      job_name: rust-lint
+      clippy_args: "--workspace --all-targets -- -D warnings"
   - component: gitlab.com/dunn.dev/pipeline/release-create@6.3.0
     inputs:
       package_name: stockhand
@@ -103,6 +107,61 @@ test:
     # The breaker's tests need curl, which the image has, and jq, which it does not.
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends jq
     - npm test
+
+# What the Rust jobs depend on. On main and for a tag they always run.
+.rust-rules:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - .gitlab-ci.yml
+        - Cargo.*
+        - crates/**/*
+        - migrations/*
+        - rust-toolchain.toml
+        - rustfmt.toml
+        - src/**/*
+        - test/**/*
+
+rust-lint:
+  extends: .rust-rules
+
+# Static programs, made with the tools of the release job. The catalog's rust-build links glibc and keeps nothing.
+rust-build:
+  extends: .rust-rules
+  stage: lint
+  image: registry.gitlab.com/dunn.dev/pipeline/ci-rust:5
+  timeout: 20 minutes
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo
+    TARGET: x86_64-unknown-linux-musl
+  cache:
+    - key:
+        files: [Cargo.lock]
+        prefix: cargo-registry
+      paths:
+        - .cargo/registry/cache
+        - .cargo/registry/index
+      policy: pull
+    - key:
+        files: [Cargo.lock]
+        prefix: cargo-target-musl
+      paths:
+        - target/
+  script:
+    # The Worker will use the same core.
+    - cargo check --locked -p stockhand-core --target wasm32-unknown-unknown
+    - cargo zigbuild --locked --release --workspace --target "$TARGET"
+    - mkdir -p dist
+    - cp "target/$TARGET/release/stockhand" "target/$TARGET/release/stockhand-test" dist/
+    # A program that needs a loader would not start on an empty image.
+    - "! ldd dist/stockhand 2>&1 | grep -F '=>'"
+    - dist/stockhand
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 week
 
 # The Worker under `wrangler dev`, met by the newest Bazel and by the last 8.x.
 real-bazel:
