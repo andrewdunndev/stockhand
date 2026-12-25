@@ -3,6 +3,7 @@
 import { readdirSync } from "node:fs";
 import { request } from "node:http";
 import { get as httpsGet } from "node:https";
+import { connect } from "node:net";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { EPOCH, type Fault, sha256, startCloud, startImpostor, startSite } from "./cloud.ts";
@@ -451,10 +452,26 @@ describe.skipIf(!process.env.TARGET)("a site and its cloud", () => {
 		});
 
 		it("is answered when Cloudflare refuses it before it has come", async () => {
-			const body = Buffer.alloc(150_000_000);
+			const size = 150_000_000;
 			cloud.fail({ answer: { status: 413, body: "<html>" }, early: "close" });
-			const sent = await said(await send(`cas/${"a".repeat(64)}`, body));
-			expect(sent).toEqual([413, "the cloud takes no file this large"]);
+			// Not with fetch: on Linux it finds the answer though the site has closed the connection on it.
+			const { hostname, port } = new URL(site.base());
+			const client = connect(Number(port), hostname);
+			let answer = "";
+			client.setEncoding("utf8").on("data", (text) => {
+				answer += text;
+			});
+			const lines = [`PUT /one/cas/${"a".repeat(64)} HTTP/1.1`, "Host: x", `Authorization: ${main}`];
+			client.write(`${[...lines, `Content-Length: ${size}`].join("\r\n")}\r\n\r\n`);
+			// It fails if the site does not take all of it.
+			await new Promise<void>((taken, failed) => {
+				client.on("error", failed);
+				client.on("close", () => failed(new Error("the site closed the connection")));
+				client.write(Buffer.alloc(size), () => taken());
+			});
+			await until("the answer has come", async () => answer.includes("the cloud takes no file this large"), 10);
+			expect(answer).toMatch(/^HTTP\/1\.1 413 /);
+			client.destroy();
 		});
 
 		it("is kept whole though the cloud had it already and reads no more", async () => {
