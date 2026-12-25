@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "stockhand-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "rsa",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "stockhand-local"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.4.4",
  "http-body-util",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "stockhand-test"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "http-body-util",
  "hyper",
