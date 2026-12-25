@@ -141,7 +141,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	const wrong = (await Promise.all(PROJECTS.map(cache.broken))).flat();
+	const wrong: unknown[] = [];
+	for (const project of PROJECTS) wrong.push(...(await cache.broken(project)));
 	if (broken) expect(wrong, "the case says that it breaks the stores").not.toEqual([]);
 	else expect(wrong, "results without their files, and keys without an object").toEqual([]);
 });

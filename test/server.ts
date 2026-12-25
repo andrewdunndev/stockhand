@@ -204,7 +204,10 @@ export async function start() {
 		async lines(): Promise<Line[]> {
 			const mark = ++marks;
 			await ask({ mark });
-			await until("the log is read", async () => program.lines.filter((line) => line.mark === mark).length === 2, 10);
+			const there = async () => program.lines.filter((line) => line.mark === mark).length === 2;
+			await until("the log is read", there, 10).catch((error) => {
+				throw new Error(`${error.message}, the program's last words:\n${program.output().slice(-3000)}`);
+			});
 			return program.lines.slice(read).filter((line) => line.mark === undefined);
 		},
 		async forget() {
