@@ -108,6 +108,84 @@ on. The rules themselves were not tried on a live domain: not that every plan ac
 and not that a blocked request is missing from the bill. After you turn the first rule on, check that
 `curl -i https://cache.example.com/healthz` gets a 403 without the header and a 200 with it.
 
+### Stop a flood without a person
+
+`breaker/stockhand-breaker` is a script for a Linux host with systemd, bash 5, curl and jq. Each minute it asks
+Cloudflare how many requests reached the Worker in the last 5 minutes and since the month (UTC) began.
+Past either bound it trips: it fills a list with every public address, and a rule that you make once
+blocks whoever is on the list. Builds then go on without the cache.
+
+- It never opens the cache again. That takes a person.
+- While it is tripped, each run checks that the list is full, fills it if not, and fails. So the failed
+  unit `stockhand-breaker.service` is the alert: watch it the way you watch your other units.
+- Five failed reads in a row trip it too, since it is then blind. That includes a host that has no network
+  for five minutes: the block follows when the network is back.
+
+To set it up:
+
+1. In the dashboard, under the account's configurations, make a custom list of the type IP, for example
+   `stockhand_stop`, and leave it empty. The Free plan has one list for the whole account. Use it for nothing else: the
+   script replaces everything in it.
+2. Make a WAF custom rule with the action **Block**, and turn it on. With an empty list it blocks nobody:
+
+   ```
+   http.host eq "cache.example.com" and ip.src in $stockhand_stop
+   ```
+
+3. Make an account API token with exactly two permissions, Account Filter Lists Edit and Account Analytics
+   Read. Who steals it can block or open the cache and read the account's figures, but cannot change a rule
+   or a Worker.
+4. On the host, in your clone, install the files. Then put the token into `token` with an editor, so that it
+   is not in the history of your shell, and your IDs, the Worker's name and the bounds into `env`:
+
+   ```sh
+   sudo install -m 755 breaker/stockhand-breaker /usr/local/bin/
+   sudo install -m 644 breaker/stockhand-breaker.service breaker/stockhand-breaker.timer /etc/systemd/system/
+   sudo install -d /etc/stockhand-breaker
+   sudo install -m 644 breaker/env.example /etc/stockhand-breaker/env
+   sudo install -m 600 /dev/null /etc/stockhand-breaker/token
+   sudoedit /etc/stockhand-breaker/token /etc/stockhand-breaker/env
+   ```
+
+5. Compare the two counts with the Worker's metrics in the dashboard. A wrong name of the Worker looks like no
+   traffic. This changes nothing:
+
+   ```sh
+   sudo /usr/local/bin/stockhand-breaker check
+   ```
+
+6. Start it: `sudo systemctl daemon-reload && sudo systemctl enable --now stockhand-breaker.timer`.
+7. Try it once. Set `MAX_5_MINUTES=1`, send a few requests, and wait until the unit has failed and
+   `curl -i https://cache.example.com/healthz` gets a 403. If the rule with the `x-door` header is on, send
+   the header too, since that rule gives the same 403 without it. Then set the bound back and open the cache.
+
+The example bounds are 50,000 requests in 5 minutes and 3,000,000 in a month. For the first, take a few
+times the most that your builds send in 5 minutes on their busiest day. For the second, stay below the 10
+million requests that the plan includes, less what your other Workers use, and well above
+what a normal month of yours has. If your projects may use up their `max_requests`, set it above the sum of
+those: the example equals the default of one project.
+
+To open the cache again, find out first what sent the requests. Then:
+
+```sh
+sudo /usr/local/bin/stockhand-breaker open
+```
+
+It empties the list and then removes its mark. If a bound is still passed it says so, and the next run trips
+again: raise the bound in `/etc/stockhand-breaker/env` first. The count for the month falls only when the next month
+begins. Two hosts may run the breaker side by side. Then open it on each of them, one after the other, since
+a host that still has its mark fills the list again.
+
+What it does not do:
+
+- It does not stop the first minutes of a flood. Cloudflare gives no number for how late its counts are, nor
+  for how soon a changed list applies everywhere.
+- It does nothing while its host is down, and nobody is told. Watch the host too.
+- It covers only the hostname in the rule. The Worker must not be reachable at another one, such as a
+  `workers.dev` address.
+- Cloudflare's counts are estimates from samples.
+- It was tested against a copy of Cloudflare's API, not on a live account. Step 7 is that test.
+
 ## Refused builds
 
 A build that is refused stays green and warns with the reason. An unreadable `netrc` file, and a

@@ -200,13 +200,62 @@ export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
 	},
 };
 
+/** Each breaks one rule of breaker/stockhand-breaker. test/breaker.ts must notice every one. */
+export const breakerProbes: Record<string, Edit[]> = {
+	"the bound for 5 minutes is not looked at": [["recent > MAX_5_MINUTES || ", ""]],
+	"the bound for the month is not looked at": [[" || month > MAX_MONTH", ""]],
+	"the month is asked for in one piece": [
+		["$start + . * 604800; [$start + (. + 1) * 604800, $now + 1] | min", "$start; $now + 1"],
+	],
+	"the weeks overlap": [["$start + (. + 1) * 604800,", "$start + (. + 1) * 604800 + 1,"]],
+	"the month begins 30 days ago": [["(10#$day - 1) * 86400", "30 * 86400"]],
+	"the list is filled before the mark is written": [
+		['\t\tlog "TRIPPED: $reason"\n', '\t\tlog "TRIPPED: $reason"\n\t\treplace "$everyone"\n'],
+	],
+	"IPv4 ends too early": [["{1..223}", "{1..222}"]],
+	"IPv6 has gaps": [["{8192..16383..16}", "{8192..16383..32}"]],
+	"a filled list is written again": [['[[ $have == "$total" ]]', "false"]],
+	"a half filled list is enough": [['[[ $have == "$total" ]]', "[[ $have != 0 ]]"]],
+	"only one page of the list is read": [["[[ -n $cursor ]] || break", "break"]],
+	"a failed change of the list passes": [[/\*\) log "the list was not changed.*? return 1 ;;/, "*) return 0 ;;"]],
+	"a pending change of the list passes": [
+		['"pending "* | "running "*) sleep 1 ;;', '"pending "* | "running "*) return 0 ;;'],
+	],
+	"it opens by itself": [["if [[ ! -e $mark ]]; then", 'if [[ -e $mark ]]; then rm "$mark"; fi\n\tif true; then']],
+	"a tripped run succeeds": [
+		['die "the cache is blocked, until', 'log "the cache is blocked, until'],
+		['$0 open"\n\tfi\n\treplace', '$0 open"; exit 0\n\tfi\n\treplace'],
+	],
+	"errors in an answer pass": [["((.errors // []) | length) == 0 and .success != false", "true"]],
+	"a missing count is 0": [['else error("a count is missing") end', "else 0 end"]],
+	"a missing account is 0": [
+		['else error("the account is missing") end', "else {} end"],
+		['else error("a count is missing") end', "else 0 end"],
+	],
+	"a request has no time limit": [['--max-time "$((left < 10 ? left : 10))" ', ""]],
+	"a good read does not reset the count": [['\t\t\trm -f "$failures"\n', ""]],
+	"the count of failed reads is emptied before it is written": [
+		['echo "$failed" >"$failures.new"\n', ': >"$failures"\n\t\t\techo "$failed" >"$failures.new"\n'],
+	],
+	"4 failed reads trip": [["failed >= 5", "failed >= 4"]],
+	"6 failed reads trip": [["failed >= 5", "failed >= 6"]],
+	"a list that is not empty passes without a mark": [["[[ $have != 0 ]] || return 0", "return 0"]],
+	"open removes the mark first": [['\treplace "[]" ||', '\trm -f "$mark"\n\treplace "[]" ||']],
+	"open does not say that a bound is passed": [["passed && die", "false && die"]],
+	"check trips": [["\tlocal have\n", "\tlocal have\n\trun\n"]],
+	"the token is an argument": [
+		["-H @<(printf 'Authorization: Bearer %s\\n' \"$token\")", '-H "Authorization: Bearer $token"'],
+	],
+	"the token is in the log": [[/"\$\{1.*?\(token\)\}"/, '"$1"']],
+};
+
 /** Small limits, so that pages end and caps bite with a few dozen files. */
 const scale: Edit[] = [
 	["const PAGE = 1000;", "const PAGE = 3;"],
 	["const D1_CAP = 1.5e9;", "const D1_CAP = 24_000;"],
 ];
 
-function apply(name: string, code: string, edits: Edit[]): string {
+export function apply(name: string, code: string, edits: Edit[]): string {
 	let mutated = code;
 	for (const [find, replace, times = 1] of edits) {
 		const parts = typeof find === "string" ? mutated.split(find) : null;
