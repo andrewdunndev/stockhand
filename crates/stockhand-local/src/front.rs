@@ -21,7 +21,7 @@ use crate::upload::{PATIENCE, Upload};
 
 /// How long a lookup waits for the cloud. Bazel gives up after the 10 s of `--remote_timeout`.
 const LOOKUP: Duration = Duration::from_secs(8);
-/// So many bytes in that time, for all lookups together, show that the line is slow and the cloud is not.
+/// So many bytes in that time, for all lookups and uploads together, show that the line is slow and the cloud is not.
 const ENOUGH: u64 = LOOKUP.as_secs() * PACE;
 /// And then for its own store.
 const LAST: Duration = Duration::from_secs(1);
@@ -40,8 +40,8 @@ pub struct Front(Arc<Inner>);
 
 struct Inner {
     lookups: Lookups<Http>,
-    /// The bytes that have come from the cloud.
-    received: Arc<AtomicU64>,
+    /// The bytes that the cloud has given and taken.
+    moved: Arc<AtomicU64>,
     /// By project and hash.
     questions: Joins,
     files: Joins,
@@ -64,7 +64,7 @@ impl Front {
     pub fn new(cloud: Http) -> Self {
         let places = |count| Arc::new(Semaphore::new(count));
         Front(Arc::new(Inner {
-            received: cloud.received(),
+            moved: cloud.moved(),
             lookups: Lookups::new(cloud),
             questions: Joins::default(),
             files: Joins::default(),
@@ -127,7 +127,7 @@ impl Front {
 impl<O: Outside + Clone + Send + Sync + 'static> Behind<Shared, Files, O> for Front {
     async fn lookup(&self, visit: &mut Visit<'_, Shared, Files, O>, hash: &str, login: &str) -> Result<Answer<Body>> {
         let end = Instant::now() + LOOKUP;
-        let (mut asked, before) = (None, self.0.received.load(Relaxed));
+        let (mut asked, before) = (None, self.0.moved.load(Relaxed));
         let ready = timeout_at(end, self.ready(visit, hash, login, &mut asked)).await;
         let cloud = &self.0.lookups.cloud;
         let ready = match ready {
@@ -138,8 +138,8 @@ impl<O: Outside + Clone + Send + Sync + 'static> Behind<Shared, Files, O> for Fr
                 ready?
             }
             Err(_) => {
-                let came = self.0.received.load(Relaxed) - before;
-                if asked.is_some() && came < ENOUGH {
+                let moved = self.0.moved.load(Relaxed) - before;
+                if asked.is_some() && moved < ENOUGH {
                     cloud.looked_up(false, visit.out);
                 }
                 Ready::Unsure

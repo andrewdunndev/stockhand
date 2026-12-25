@@ -39,6 +39,8 @@ const WORDS: u64 = 4096;
 /// a place for ever.
 const WHOLE: u64 = 60;
 pub const PACE: u64 = 32 * 1024;
+/// So much of an upload may still lie in the buffers of this machine. A cloud that takes nothing leaves it there.
+const UNSENT: u64 = 512 * 1024;
 const AGENT: &str = concat!("stockhand/", env!("CARGO_PKG_VERSION"));
 
 /// The secret value of the `x-door` header, for a rule in front of the cloud. Its `Debug` text does not show it.
@@ -79,7 +81,7 @@ pub struct Http {
     /// Without a slash at its end.
     address: String,
     door: Option<Door>,
-    received: Arc<AtomicU64>,
+    moved: Arc<AtomicU64>,
 }
 
 impl Http {
@@ -102,13 +104,13 @@ impl Http {
             client,
             address: address.trim_end_matches('/').into(),
             door,
-            received: Arc::default(),
+            moved: Arc::default(),
         })
     }
 
-    /// Counts the bytes of all results and files that have come.
-    pub fn received(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.received)
+    /// Counts the bytes that the cloud has given and taken: of all results and files that have come, and of uploads.
+    pub fn moved(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.moved)
     }
 }
 
@@ -129,12 +131,14 @@ impl Upstream for Http {
         let turn = Arc::new(Mutex::new(Turn {
             cloud: Some((Instant::now(), HEAD)),
             client: None,
+            sent: 0,
         }));
         let request = match ask.upload {
             None => request.body(whole(vec![])),
             Some((size, body)) => {
-                let (body, turn) = (Reading::new(size, body), Arc::clone(&turn));
-                request.method(Method::PUT).body(Sending { body, turn }.boxed_unsync())
+                let (body, turn, moved) = (Reading::new(size, body), Arc::clone(&turn), self.moved());
+                let sending = Sending { body, turn, moved };
+                request.method(Method::PUT).body(sending.boxed_unsync())
             }
         };
         let mut sent = pin!(self.client.request(request.map_err(failed)?));
@@ -160,6 +164,10 @@ impl Upstream for Http {
             Some(value.to_str().ok()?.to_string())
         };
         let status = head.status.as_u16();
+        if status == 200 {
+            // It has taken the rest too.
+            self.moved.fetch_add(lock(&turn).sent.min(UNSENT), Relaxed);
+        }
         let mut body = patient(body, PIECE);
         let mut words = vec![];
         if status != 200 {
@@ -195,7 +203,7 @@ impl Upstream for Http {
             most,
             end,
             flaw: flaw.clone(),
-            received: self.received(),
+            moved: self.moved(),
         };
         (Box::new(bounded), flaw)
     }
@@ -210,7 +218,7 @@ struct Bounded {
     most: u64,
     end: Pin<Box<Sleep>>,
     flaw: Flaw,
-    received: Arc<AtomicU64>,
+    moved: Arc<AtomicU64>,
 }
 impl AsyncRead for Bounded {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
@@ -225,7 +233,7 @@ impl AsyncRead for Bounded {
             Poll::Ready(Ok(())) => {
                 let length = (buffer.filled().len() - before) as u64;
                 self.count += length;
-                self.received.fetch_add(length, Relaxed);
+                self.moved.fetch_add(length, Relaxed);
                 if self.count > self.most {
                     format!("more than {} bytes", self.most)
                 } else if length == 0 && self.count < self.least {
@@ -259,12 +267,15 @@ struct Turn {
     cloud: Option<(Instant, Duration)>,
     /// Why the client's bytes have ended too early.
     client: Option<String>,
+    /// The bytes of the upload that have left for the cloud.
+    sent: u64,
 }
 
 /// The body of an upload. It notes whose turn it is.
 struct Sending {
     body: Reading,
     turn: Arc<Mutex<Turn>>,
+    moved: Arc<AtomicU64>,
 }
 impl hyper::body::Body for Sending {
     type Data = Bytes;
@@ -274,8 +285,14 @@ impl hyper::body::Body for Sending {
         let polled = Pin::new(&mut self.body).poll_frame(cx);
         let mut turn = lock(&self.turn);
         turn.cloud = polled.is_ready().then(|| (Instant::now(), UPLOAD));
-        if let Poll::Ready(Some(Err(error))) = &polled {
-            turn.client = Some(error.to_string());
+        match &polled {
+            Poll::Ready(Some(Err(error))) => turn.client = Some(error.to_string()),
+            Poll::Ready(Some(Ok(frame))) => {
+                let before = turn.sent.saturating_sub(UNSENT);
+                turn.sent += frame.data_ref().map_or(0, Bytes::len) as u64;
+                self.moved.fetch_add(turn.sent.saturating_sub(UNSENT) - before, Relaxed);
+            }
+            _ => {}
         }
         drop(turn);
         polled

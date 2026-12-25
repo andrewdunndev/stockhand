@@ -589,8 +589,15 @@ export const lookupProbes: Record<string, Edit[]> = {
 	],
 	"a lookup has no time limit": [["Instant::now() + LOOKUP;", "Instant::now() + 9 * LOOKUP;"]],
 	"a late lookup is not counted": [["cloud.looked_up(false, visit.out);", ""]],
-	"a late lookup counts though much has come": [["asked.is_some() && came < ENOUGH", "asked.is_some()"]],
-	"a cloud that trickles is not away": [["asked.is_some() && came < ENOUGH", "asked.is_some() && came == 0"]],
+	"a late lookup counts though much has come": [["asked.is_some() && moved < ENOUGH", "asked.is_some()"]],
+	"a cloud that trickles is not away": [["asked.is_some() && moved < ENOUGH", "asked.is_some() && moved == 0"]],
+	"what the cloud takes of an upload does not count": [
+		["self.moved.fetch_add(turn.sent.saturating_sub(UNSENT) - before, Relaxed);", "let _ = before;"],
+	],
+	"an upload that the cloud has taken does not count": [
+		["self.moved.fetch_add(lock(&turn).sent.min(UNSENT), Relaxed);", ""],
+	],
+	"what lies in this machine's buffers counts": [["const UNSENT: u64 = 512 * 1024;", "const UNSENT: u64 = 0;"]],
 	"there is no end of questions at once": [["const QUESTIONS: usize = 64;", "const QUESTIONS: usize = 640;"]],
 	"there is no end of files at once": [["const FILES: usize = 32;", "const FILES: usize = 320;"]],
 	"held results are served for 8 days": [["const HELD: i64 = 7;", "const HELD: i64 = 8;"]],

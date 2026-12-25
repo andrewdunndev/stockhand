@@ -588,6 +588,53 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			expect(asked()).toEqual([]);
 		});
 
+		describe("during uploads", () => {
+			const names = [1, 2, 3, 4].map((i) => `result ${i}`);
+			let client: AbortController;
+			let send: (body: string) => Promise<unknown>;
+			beforeEach(async () => {
+				for (const name of names) await share(name, [name.repeat(20)]);
+				await look(sha256("not there"));
+				client = new AbortController();
+				const { signal } = client;
+				const headers = { Authorization: await job(site.now()) };
+				send = (body) =>
+					fetch(`${site.base()}/one/cas/${sha256(body)}`, { method: "PUT", body, headers, signal }).catch(() => {});
+			});
+			afterEach(() => client.abort());
+			/** Three lookups run out of time while uploads meet this fault. Returns whether the site then asks on. */
+			async function asksOn(fault: Fault, uploads: () => Promise<unknown>) {
+				cloud.fail({ method: "GET", trickle: 200 }, { method: "PUT", ...fault });
+				void uploads();
+				// The buffers of the system are full by then.
+				await new Promise((resolve) => setTimeout(resolve, 2000));
+				const [other = "", ...late] = names.map(sha256).reverse();
+				expect((await Promise.all(late.map(timed))).map(([status]) => status)).toEqual([404, 404, 404]);
+				cloud.fail();
+				return (await look(other)) === 200;
+			}
+
+			it("is not away while a large one goes over a slow line", async () => {
+				expect(await asksOn({ slow: 100 }, () => send("x".repeat(40_000_000)))).toBe(true);
+			});
+
+			it("is not away while it takes one small one after the other", async () => {
+				const all = async () => {
+					for (let i = 0; !client.signal.aborted; i++) await send(`${i}`.padEnd(100_000, "."));
+				};
+				expect(await asksOn({ wait: 300 }, all)).toBe(true);
+			});
+
+			it("is away when it takes nothing of them either", async () => {
+				// They begin while the lookups wait, so all that this machine holds of them has just been sent.
+				const all = async () => {
+					await new Promise((resolve) => setTimeout(resolve, 4000));
+					await Promise.all(["a", "b", "c", "d"].map((body) => send(body.repeat(300_000))));
+				};
+				expect(await asksOn({ within: "stall" }, all)).toBe(false);
+			});
+		});
+
 		it("leaves what is held for 7 days", async () => {
 			const key = await share("x");
 			await look(key);
