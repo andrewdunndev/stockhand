@@ -115,7 +115,9 @@ run() {
 			[[ ! -e $failures ]] || failed=$(<"$failures")
 			[[ $failed =~ ^[0-9]$ ]] || failed=0
 			failed=$((failed + 1))
-			echo "$failed" >"$failures"
+			# A run that dies here must not lose the count, so the new one replaces the old in one step.
+			echo "$failed" >"$failures.new"
+			mv -f "$failures.new" "$failures"
 			log "failed read $failed of 5"
 			((failed >= 5)) || return 0
 			reason="5 failed reads in a row"

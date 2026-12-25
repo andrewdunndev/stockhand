@@ -164,6 +164,7 @@ async function setup(t: TestContext) {
 	return {
 		cloud,
 		breaker,
+		program,
 		marked: () => existsSync(mark),
 		args: () => readFileSync(args, "utf8"),
 		reach(requests: number, at = seconds(cloud.now) - MINUTE) {
@@ -334,6 +335,17 @@ describe("breaker", { concurrency: 8 }, () => {
 		assert.match(output, /TRIPPED: 5 failed reads in a row/);
 		assert.equal(marked(), true);
 		assert.equal(cloud.items.length, EVERYONE);
+	});
+
+	test("a run that dies while it counts does not lose the count", async (t) => {
+		const { cloud, breaker, marked, program } = await setup(t);
+		cloud.override = failGraphql(500, "");
+		for (let i = 1; i <= 4; i++) assert.equal((await breaker("run")).code, 0);
+		program("mv", "kill -9 $PPID");
+		assert.equal((await breaker("run")).code, null);
+		assert.equal(marked(), false);
+		program("mv", 'exec /bin/mv "$@"');
+		assert.match((await breaker("run")).output, /TRIPPED: 5 failed reads in a row/);
 	});
 
 	const one = [{ sum: { requests: 1 } }];

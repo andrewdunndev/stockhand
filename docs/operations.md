@@ -156,7 +156,8 @@ To set it up:
 
 6. Start it: `sudo systemctl daemon-reload && sudo systemctl enable --now stockhand-breaker.timer`.
 7. Try it once. Set `MAX_5_MINUTES=1`, send a few requests, and wait until the unit has failed and
-   `curl -i https://cache.example.com/healthz` gets a 403. Then set the bound back and open the cache.
+   `curl -i https://cache.example.com/healthz` gets a 403. If the rule with the `x-door` header is on, send
+   the header too, since that rule gives the same 403 without it. Then set the bound back and open the cache.
 
 The example bounds are 50,000 requests in 5 minutes and 3,000,000 in a month. For the first, take a few
 times the most that your builds send in 5 minutes on their busiest day. For the second, stay below the 10

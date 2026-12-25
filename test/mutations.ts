@@ -234,6 +234,9 @@ export const breakerProbes: Record<string, Edit[]> = {
 	],
 	"a request has no time limit": [['--max-time "$((left < 10 ? left : 10))" ', ""]],
 	"a good read does not reset the count": [['\t\t\trm -f "$failures"\n', ""]],
+	"the count of failed reads is emptied before it is written": [
+		['echo "$failed" >"$failures.new"\n', ': >"$failures"\n\t\t\techo "$failed" >"$failures.new"\n'],
+	],
 	"4 failed reads trip": [["failed >= 5", "failed >= 4"]],
 	"6 failed reads trip": [["failed >= 5", "failed >= 6"]],
 	"a list that is not empty passes without a mark": [["[[ $have != 0 ]] || return 0", "return 0"]],
