@@ -1,57 +1,121 @@
-// Runs the tests other than the race once for each probe in mutations.ts, and the breaker's tests for each of
-// its own. They must fail each time.
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+// Breaks one rule at a time in a copy of this repository, and runs the tests there: for each probe in
+// mutations.ts those over HTTP or the scripted ones, and the breaker's own for each of its. A test must notice
+// every time.
+import { spawn } from "node:child_process";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { apply, breakerProbes, otherProbes, probes } from "./mutations.ts";
+import { apply, breakerProbes, otherProbes, probes, scripted } from "./mutations.ts";
 
-const tmp = mkdtempSync(join(tmpdir(), "probe-"));
-const report = join(tmp, "report.json");
-const missed: string[] = [];
-for (const probe of ["", ...Object.keys(probes), ...Object.keys(otherProbes)]) {
-	const { status, stdout, stderr } = spawnSync(
+/** So many copies are tested side by side, each with one simulator. */
+const TOGETHER = 3;
+const ROOT = join(import.meta.dirname, "..");
+const tmp = realpathSync(mkdtempSync(join(tmpdir(), "probe-")));
+process.on("exit", () => rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
+
+function run(command: string, args: string[], cwd: string, env = {}): Promise<{ code: number | null; output: string }> {
+	const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+	let output = "";
+	for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", (data) => (output += data));
+	return new Promise((resolve, reject) => {
+		child.on("error", reject).on("close", (code) => resolve({ code, output }));
+	});
+}
+
+let copies = 0;
+/** Runs one project of vitest.config.ts on a changed copy. Returns the names of the cases that failed. */
+async function vitest(project: string, change: (copy: string) => void, ...args: string[]): Promise<string[]> {
+	const copy = join(tmp, `${++copies}`);
+	mkdirSync(copy);
+	for (const name of ["src", "test", "migrations", "package.json", "wrangler.jsonc", "vitest.config.ts"]) {
+		cpSync(join(ROOT, name), join(copy, name), { recursive: true });
+	}
+	symlinkSync(join(ROOT, "node_modules"), join(copy, "node_modules"));
+	change(copy);
+	const report = join(copy, "report.json");
+	const { code, output } = await run(
 		"node_modules/.bin/vitest",
 		[
 			"run",
-			"test/app.test.ts",
-			"test/identity.test.ts",
-			"test/result.test.ts",
+			"--project",
+			project,
+			"--bail=1",
+			"--maxWorkers=1",
+			"--fsModuleCache=false",
 			"--reporter=json",
 			`--outputFile=${report}`,
+			...args,
 		],
-		{ env: { ...process.env, PROBE: probe }, encoding: "utf8" },
+		copy,
 	);
-	let failed: string[];
-	try {
-		const { testResults } = JSON.parse(readFileSync(report, "utf8")) as {
-			testResults: { assertionResults: { status: string; title: string }[] }[];
-		};
-		failed = testResults
-			.flatMap((file) => file.assertionResults)
-			.filter((one) => one.status === "failed")
-			.map((one) => one.title);
-	} catch {
-		throw new Error(`no result for "${probe}": ${stdout}${stderr}`);
+	const failed = (JSON.parse(readFileSync(report, "utf8")) as Report).testResults
+		.flatMap((file) => file.assertionResults)
+		.filter((one) => one.status === "failed")
+		.map((one) => one.title);
+	// Red without a case is a program that did not start, which says nothing about the rule.
+	if (!code !== !failed.length)
+		throw new Error(`exit ${code}, but ${failed.length} cases failed:\n${output.slice(-3000)}`);
+	rmSync(copy, { recursive: true, maxRetries: 3 });
+	return failed;
+}
+interface Report {
+	testResults: { assertionResults: { status: string; title: string }[] }[];
+}
+// The shipped entry's own tests are about its settings, which no probe changes.
+const files = readdirSync(import.meta.dirname).filter((name) => name.endsWith(".test.ts") && name !== "worker.test.ts");
+const http = (change: (copy: string) => void) => vitest("http", change, ...files.map((name) => `test/${name}`));
+const inside = (change: (copy: string) => void) => vitest("inside", change, "test/scripted.test.ts");
+
+async function breaker(name: string): Promise<string[]> {
+	const BREAKER = join(tmp, `breaker-${++copies}`);
+	writeFileSync(
+		BREAKER,
+		apply(name, readFileSync(join(ROOT, "breaker/stockhand-breaker"), "utf8"), breakerProbes[name]),
+	);
+	const { code, output } = await run("node", ["--test", "--test-reporter=tap", "test/breaker.ts"], ROOT, { BREAKER });
+	return code ? [...output.matchAll(/^ {4}not ok \d+ - (.*)$/gm)].map((one) => one[1]) : [];
+}
+
+const all = { ...otherProbes };
+for (const [name, edits] of Object.entries(probes)) all[name] = { file: "cache.ts", edits };
+const jobs: [name: string, run: () => Promise<string[]>, green?: true][] = [
+	["the source as it is, over HTTP", () => http(() => {}), true],
+	["the source as it is, scripted", () => inside(() => {}), true],
+	...Object.entries(all).map(([name, { file, edits }]): [string, () => Promise<string[]>] => [
+		name,
+		() =>
+			(scripted.has(name) ? inside : http)((copy) => {
+				const path = join(copy, "src", file);
+				writeFileSync(path, apply(name, readFileSync(path, "utf8"), edits));
+			}),
+	]),
+	...Object.keys(breakerProbes).map((name): [string, () => Promise<string[]>] => [name, () => breaker(name)]),
+];
+
+const wrong: string[] = [];
+const next = jobs.values();
+async function work() {
+	for (const [name, run, green = false] of next) {
+		const began = Date.now();
+		const failed = await run().catch((error: Error) => error);
+		const good = Array.isArray(failed) && !failed.length === green;
+		if (!good) wrong.push(name);
+		const found = Array.isArray(failed) ? (failed.length ? `red in "${failed[0]}"` : "green") : failed.message;
+		console.log(`${good ? "" : "WRONG: "}${name}: ${found} (${Math.round((Date.now() - began) / 1000)} s)`);
 	}
-	if (probe ? !failed.length : status !== 0) missed.push(probe || "the source as it is");
-	rmSync(report);
-	console.log(`${probe || "no probe"}: ${failed.length ? `red in ${failed.length}: ${failed[0]}` : "green"}`);
 }
-const script = readFileSync("breaker/stockhand-breaker", "utf8");
-for (const [probe, edits] of Object.entries(breakerProbes)) {
-	const BREAKER = join(tmp, "breaker");
-	writeFileSync(BREAKER, apply(probe, script, edits));
-	const { status, stdout } = spawnSync("node", ["--test", "--test-reporter=tap", "test/breaker.ts"], {
-		env: { ...process.env, BREAKER },
-		encoding: "utf8",
-	});
-	const failed = [...stdout.matchAll(/^ {4}not ok \d+ - (.*)$/gm)].map((one) => one[1]);
-	if (!status || !failed.length) missed.push(probe);
-	console.log(`${probe}: ${failed.length ? `red in ${failed.length}: ${failed[0]}` : "green"}`);
-}
-rmSync(tmp, { recursive: true });
-if (missed.length) {
-	console.error(`not as it must be: ${missed.join(", ")}`);
+await Promise.all(Array.from({ length: TOGETHER }, work));
+if (wrong.length) {
+	console.error(`not as it must be: ${wrong.join(", ")}`);
 	process.exit(1);
 }
