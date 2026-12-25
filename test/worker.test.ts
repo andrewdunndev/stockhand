@@ -1,11 +1,9 @@
 // The Worker as it is shipped, for what test/worker.ts cannot show: how it reads its settings, and its timer.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { freePort, launch, type Program, until } from "./server.ts";
+import { freePort, launch, type Program, temporary, until } from "./server.ts";
 import { configure, dev, QUIET, WRANGLER } from "./start.ts";
 
 const PATH = `cas/${"a".repeat(64)}`;
@@ -16,12 +14,9 @@ const headers = { Authorization: `Basic ${btoa("login:ann's token")}` };
 let folder: string;
 let program: Program | undefined;
 beforeEach(() => {
-	folder = mkdtempSync(join(tmpdir(), "stockhand-"));
+	folder = temporary();
 });
-afterEach(async () => {
-	await stop();
-	rmSync(folder, { recursive: true });
-});
+afterEach(stop);
 async function stop() {
 	await program?.stop();
 	program = undefined;

@@ -22,8 +22,24 @@ function kill(child: ChildProcess) {
 		// It has ended by itself.
 	}
 }
-process.on("exit", () => running.forEach(kill));
-process.on("SIGTERM", () => process.exit(1));
+const folders = new Set<string>();
+function leaveNothing() {
+	for (const child of running) kill(child);
+	for (const folder of folders) rmSync(folder, { recursive: true, force: true, maxRetries: 3 });
+}
+process.on("exit", leaveNothing);
+// Vitest ends a file this way when another one was red, and lets nobody call process.exit.
+process.once("SIGTERM", () => {
+	leaveNothing();
+	process.kill(process.pid, "SIGTERM");
+});
+
+/** An empty folder that goes when this process ends. */
+export function temporary(): string {
+	const folder = mkdtempSync(join(tmpdir(), "stockhand-"));
+	folders.add(folder);
+	return folder;
+}
 
 export async function until<T>(what: string, look: () => Promise<T | undefined | false>, seconds = 60): Promise<T> {
 	for (const end = Date.now() + seconds * 1000; Date.now() < end; ) {
@@ -129,7 +145,7 @@ export type Cache = Awaited<ReturnType<typeof start>>;
 
 /** The program, its log, its stores and GitLab's keys, all for one test file. */
 export async function start() {
-	const state = mkdtempSync(join(tmpdir(), "stockhand-"));
+	const state = temporary();
 	const good = (response: ServerResponse): unknown => response.end(keySet(jwk));
 	/** GitLab's side: how it answers, and how often it was asked. */
 	const gitlab = { good, answer: good, asked: 0 };
@@ -194,7 +210,6 @@ export async function start() {
 			await program.stop();
 			keys.closeAllConnections();
 			keys.close();
-			rmSync(state, { recursive: true });
 		},
 	};
 	await run();
