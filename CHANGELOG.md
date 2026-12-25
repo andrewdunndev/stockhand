@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A 200 to an upload has `X-Stockhand-Outcome`: `stored`, or `known` if it was there already.
+
 ## 0.3.0
 
 - The same cache as one program for your own network, with SQLite and files instead of Cloudflare: a static binary

@@ -166,6 +166,9 @@ pub async fn serve<D: Db, B: Blobs>(
         let usage = line.get("kind").is_some_and(|kind| kind == "usage");
         headers.push(("Allow", if usage { "GET" } else { "GET, PUT" }.into()));
     }
+    if head.method == "PUT" && answer.status == 200 {
+        headers.push(("X-Stockhand-Outcome", answer.outcome.to_string()));
+    }
     if !answer.writer.is_empty() {
         headers.push(("X-Stockhand-Writer", answer.writer));
     }

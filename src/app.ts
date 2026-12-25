@@ -96,6 +96,7 @@ async function respond(request: Request, env: Env, identify: Identify, random: (
 	}
 	if (answer.status === 401) headers.set("WWW-Authenticate", 'Basic realm="stockhand"');
 	if (answer.status === 405) headers.set("Allow", line.kind === "usage" ? "GET" : "GET, PUT");
+	if (request.method === "PUT" && answer.status === 200) headers.set("X-Stockhand-Outcome", answer.outcome);
 	if (answer.writer) headers.set("X-Stockhand-Writer", answer.writer);
 	if (answer.confirmed) headers.set("X-Stockhand-Confirmed", answer.confirmed);
 	if (body) headers.set("Content-Type", line.hash ? "application/octet-stream" : "application/json");

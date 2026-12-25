@@ -96,6 +96,21 @@ describe("routes", () => {
 		expect((await send(path, { method, as: null })).status).toBe(status);
 	});
 
+	it("says stored, then known", async () => {
+		const outcome = (response: Response) => [response.status, response.headers.get("X-Stockhand-Outcome")];
+		const uploads: [string, Uint8Array<ArrayBuffer>][] = [
+			[`cas/${sha256(small("a"))}`, small("a")],
+			[`cas/${sha256(large("b"))}`, large("b")],
+			[`ac/${ACTION}`, actionResult([sha256(small("a"))])],
+		];
+		for (const [path, body] of uploads) {
+			expect(outcome(await put(path, body))).toEqual([200, "stored"]);
+			expect(outcome(await put(path, body))).toEqual([200, "known"]);
+			expect(outcome(await send(`/one/${path}`, { as: person("ann") }))).toEqual([200, null]);
+		}
+		expect(outcome(await put(`cas/${OTHER}`, small("wrong")))).toEqual([400, null]);
+	});
+
 	it.each<[string, unknown, string]>([
 		["PROJECT_MY_APP", { max_byte: 1 }, "removed, not max_byte"],
 		["PROJECT_MY_APP", { max_rows: "5" }, "max_rows must be a whole number"],

@@ -100,9 +100,9 @@ impl<'a> Iterator for Fields<'a> {
     }
 }
 
-struct Digest {
-    hash: String,
-    size: u64,
+pub struct Digest {
+    pub hash: String,
+    pub size: u64,
 }
 
 /// Digest: hash = 1, size_bytes = 2.
@@ -164,8 +164,8 @@ fn number(message: &[u8], wanted: u64) -> Result<u64> {
 
 #[derive(Default)]
 pub struct Read {
-    pub files: Vec<String>,
-    pub trees: Vec<String>,
+    pub files: Vec<Digest>,
+    pub trees: Vec<Digest>,
     pub paths: Vec<String>,
     /// One line for each thing that another run of the action must repeat.
     pub outputs: Vec<String>,
@@ -203,7 +203,6 @@ pub fn read_result(message: &[u8]) -> Result<Read> {
         match field {
             2 => {
                 let digests = digests_in(value, 2)?;
-                read.files.extend(digests.iter().map(|digest| digest.hash.clone()));
                 // Bazel may take a file from here, and then does not check it against the hash.
                 let mut inline = String::new();
                 for field in fields(value) {
@@ -217,13 +216,14 @@ pub fn read_result(message: &[u8]) -> Result<Read> {
                 }
                 let kind = if number(value, 4)? != 0 { "executable" } else { "file" };
                 output(value, format!("{kind} {}{inline}", contents(&digests)))?;
+                read.files.extend(digests);
             }
             3 => {
                 let digests = digests_in(value, 3)?;
-                read.trees.extend(digests.iter().map(|digest| digest.hash.clone()));
                 output(value, format!("directory {}", contents(&digests)))?;
+                read.trees.extend(digests);
             }
-            6 | 8 => read.files.push(digest_of(value)?.hash),
+            6 | 8 => read.files.push(digest_of(value)?),
             10..=12 => output(value, format!("symlink to {}", last_text(value, 2)?))?,
             _ => {}
         }
@@ -277,7 +277,7 @@ fn cut(line: &str) -> String {
 }
 
 /// Tree: root = 1, children = 2, both Directory: files = 1 (digest = 2).
-pub fn read_tree(message: &[u8]) -> Result<Vec<String>> {
+pub fn read_tree(message: &[u8]) -> Result<Vec<Digest>> {
     let mut files = vec![];
     for field in fields(message) {
         let (field, directory) = field?;
@@ -287,7 +287,7 @@ pub fn read_tree(message: &[u8]) -> Result<Vec<String>> {
         for field in fields(directory) {
             let (inner, file) = field?;
             if inner == 1 {
-                files.extend(digests_in(file, 2)?.into_iter().map(|digest| digest.hash));
+                files.extend(digests_in(file, 2)?);
             }
         }
     }

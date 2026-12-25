@@ -202,6 +202,10 @@ export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
 		file: "app.ts",
 		edits: [["if (!identity) {", 'if (!identity && kind !== "usage") {']],
 	},
+	"an upload is always said to be stored": {
+		file: "app.ts",
+		edits: [['"X-Stockhand-Outcome", answer.outcome', '"X-Stockhand-Outcome", "stored"']],
+	},
 };
 
 const OF_RESULT = "(SELECT value FROM results, json_each(results.files) WHERE results.hash = ?1)";
@@ -312,9 +316,12 @@ export const rustEdits: Record<string, Edit[]> = {
 	"a reader's own limit is not passed on": [["max_requests_day: reader.max_requests_day,", "max_requests_day: None,"]],
 	"stdout is compared": [
 		[
-			"6 | 8 => read.files.push(digest_of(value)?.hash),",
-			"6 | 8 => {\n read.files.push(digest_of(value)?.hash);\n output(value, String::new())?;\n }",
+			"6 | 8 => read.files.push(digest_of(value)?),",
+			"6 | 8 => {\n read.files.push(digest_of(value)?);\n output(value, String::new())?;\n }",
 		],
+	],
+	"an upload is always said to be stored": [
+		['"X-Stockhand-Outcome", answer.outcome.to_string()', '"X-Stockhand-Outcome", "stored".into()'],
 	],
 	"another project is asked for its usage": [
 		[
