@@ -146,6 +146,7 @@ What else to know:
 
 - The site has no login of its own. It asks the cloud with the login of the job or person that asks it, so each
   request counts there for them. The first builds at an empty site send about as many requests as without a site.
+- It sends only the token of a login on, and refuses one of more than 8192 bytes with a 401. A CI token has about 2000.
 - A person that you remove only from the Worker can still read what the site holds and has confirmed that day.
 - A lookup waits for the cloud for up to 8 seconds, so keep `--remote_timeout=10s`, and let your proxy wait that long.
   If the files take longer, the action is built, and the next build finds them.

@@ -13,7 +13,8 @@ import { MAIN, MIGRATIONS, sign, until } from "./server.ts";
 const DOOR = "the-door-value-0123456789";
 const HOST = "cache.test";
 const DAY = 86_400;
-const basic = (password: string) => `Basic ${btoa(`login:${password}`)}`;
+/** Without a name, as a site sends it on. */
+const basic = (password: string, name = "") => `Basic ${btoa(`${name}:${password}`)}`;
 const ANN = basic("ann's token");
 const BOB = basic("bob's token");
 /** A project in GitLab that the cloud does not know, and one whose jobs may only read there. */

@@ -2,6 +2,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use stockhand_core::identity::token_only;
 use stockhand_core::upstream::{Ask, Cloud, Failure, Flaw, Meaning, Reply, Said, Upstream, meaning};
 use stockhand_core::{Outside, Result};
 use stockhand_local::cloud::Door;
@@ -173,6 +174,17 @@ fn does_not_stay_away_when_the_clock_goes_back() {
         assert_eq!(site.look().await, "answer");
         assert_eq!(site.look().await, "answer");
     });
+}
+
+#[test]
+fn a_login_is_sent_on_as_its_token_alone() {
+    // A name, and a token with a colon and bytes above 127. Then the same in base64url.
+    for login in ["Basic YW5uOnTDtms6//4/", "basic  YW5uOnTDtms6__4_"] {
+        assert_eq!(token_only(login).unwrap(), "Basic OnTDtms6//4/");
+    }
+    for login in ["", "Bearer YW5uOnTDtms6//4/", "Basic YW5uOg==", "Basic YW5u", "Basic ?"] {
+        assert_eq!(token_only(login), None, "{login}");
+    }
 }
 
 mod the_copy_of_an_upload {

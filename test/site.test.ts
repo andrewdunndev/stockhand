@@ -10,7 +10,8 @@ import { MAIN, MIGRATIONS, sign, until } from "./server.ts";
 const DOOR = "the-door-value-0123456789";
 const HOST = "cache.test";
 const DAY = 86_400;
-const basic = (password: string) => `Basic ${btoa(`login:${password}`)}`;
+/** Without a name, as a site sends it on. */
+const basic = (password: string, name = "") => `Basic ${btoa(`${name}:${password}`)}`;
 const ANN = basic("ann's token");
 const BOB = basic("bob's token");
 /** Only the site knows her. */
@@ -117,6 +118,35 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			"x-door": DOOR,
 		};
 		expect(cloud.seen.map(({ headers }) => headers)).toEqual([sent, sent]);
+	});
+
+	it("sends on the token alone, and refuses one that is too long", async () => {
+		const [short, long] = ["t".repeat(8192), "t".repeat(8193)];
+		const more = [short, long].map((token, i) => ({ name: `carl${i}`, sha256: sha256(token) }));
+		const plan = { readers: [...readers("ann"), ...more], ci_rules };
+		await cloud.worker.ask({ projects: { one: plan } });
+		await site.ask({ projects: { one: plan } });
+		const keys = [];
+		for (const name of ["x", "y", "z"]) keys.push(await share(name));
+		// The proxy takes heads of 16 KB, and answers others as Cloudflare might: without an epoch.
+		for (const key of keys) expect(await look(key, basic("ann's token", "n".repeat(60_000)))).toBe(200);
+		expect(new Set(cloud.seen.map(({ headers }) => headers.authorization))).toEqual(new Set([ANN]));
+
+		asked();
+		const refused = await get(`ac/${sha256("unknown")}`, basic(long, "login"));
+		expect([refused.status, await refused.text(), refused.headers.get("WWW-Authenticate")]).toEqual([
+			401,
+			"no valid token for this project, check the netrc entry for this host\n",
+			REALM["WWW-Authenticate"],
+		]);
+		expect(asked()).toEqual([]);
+		expect(await look(sha256("unknown"), basic(short, "login"))).toBe(404);
+		// GitLab's own tokens have some 30 claims, and are a third as long.
+		const claims = { ...MAIN, aud: `https://${HOST}/one`, job_id: "7", user_identities: "i".repeat(3500) };
+		const token = await sign(site.now(), claims);
+		expect(token.length).toBeGreaterThan(5000);
+		expect(await look(sha256("another"), basic(token, "gitlab"))).toBe(404);
+		expect(asked()).toHaveLength(2);
 	});
 
 	it("serves a second one without a request, and asks again the next day", async () => {

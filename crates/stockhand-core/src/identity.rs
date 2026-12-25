@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use base64::Engine;
 use base64::alphabet;
-use base64::engine::general_purpose::{GeneralPurpose, NO_PAD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{GeneralPurpose, NO_PAD, STANDARD, URL_SAFE_NO_PAD};
 use rsa::{BoxedUint, Pkcs1v15Sign, PublicKey};
 use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -378,6 +378,19 @@ fn public_key(key: &Json) -> Result<PublicKey> {
         Ok(BoxedUint::from_be_slice_vartime(&bytes))
     };
     PublicKey::new(number("n")?, number("e")?).map_err(failed)
+}
+
+/// The most bytes of a token that a site sends on. A job's has about 2,000. In base64 this stays under 16 KB, which
+/// servers take in one header.
+const LONGEST: usize = 8 * 1024;
+
+/// A login as a site sends it on: the token alone. The rest is the client's own word, and a header that is too long would
+/// be refused in front of the cloud, as if that were in trouble. None if there is no token, or one that is too long.
+pub fn token_only(login: &str) -> Option<String> {
+    // Each character stands for one byte.
+    let token: Vec<u8> = password(login)?.chars().map(|one| one as u8).collect();
+    let fits = (1..=LONGEST).contains(&token.len());
+    fits.then(|| format!("Basic {}", STANDARD.encode([b":", &token[..]].concat())))
 }
 
 /// The password of a Basic header. Bazel sends base64 for netrc, and base64url for a login in the URL.

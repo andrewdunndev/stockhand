@@ -27,8 +27,12 @@ const HELD: i64 = 7;
 const MAX_MISSES: usize = 100_000;
 
 /// Who answers lookups and takes uploads: the program's own store alone, as it stands here, or a site, which looks to its
-/// cloud first. `login` is the Authorization header of whoever asks, and who uploads may write.
+/// cloud first. `login` is what `login` has made of the Authorization header, and who uploads may write.
 pub trait Behind<D: Db, B: Blobs, O: Outside> {
+    /// What is sent on of a login, or None to refuse it.
+    fn login(&self, login: &str) -> Option<String> {
+        Some(login.into())
+    }
     async fn lookup(&self, visit: &mut Visit<'_, D, B, O>, hash: &str, _login: &str) -> Result<Answer<B::Body>> {
         get_result(visit, hash).await
     }
@@ -57,6 +61,10 @@ pub trait Behind<D: Db, B: Blobs, O: Outside> {
 impl<D: Db, B: Blobs, O: Outside> Behind<D, B, O> for () {}
 
 impl<D: Db, B: Blobs, O: Outside, C: Behind<D, B, O>> Behind<D, B, O> for Option<C> {
+    fn login(&self, login: &str) -> Option<String> {
+        self.as_ref()
+            .map_or_else(|| Some(login.into()), |cloud| cloud.login(login))
+    }
     async fn lookup(&self, visit: &mut Visit<'_, D, B, O>, hash: &str, login: &str) -> Result<Answer<B::Body>> {
         match self {
             Some(cloud) => cloud.lookup(visit, hash, login).await,

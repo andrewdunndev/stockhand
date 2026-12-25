@@ -21,7 +21,7 @@ pub struct Ask<'a, S> {
     /// `ac` or `cas`.
     pub kind: &'a str,
     pub hash: &'a str,
-    /// The Authorization header of whoever asks the site.
+    /// The Authorization header, made anew from the token of whoever asks the site.
     pub login: &'a str,
     /// The size and the bytes of an upload. Without them it is a lookup.
     pub upload: Option<(u64, S)>,

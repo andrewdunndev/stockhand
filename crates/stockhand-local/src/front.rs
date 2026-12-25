@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use stockhand_core::cache::{Answer, Visit};
+use stockhand_core::identity::token_only;
 use stockhand_core::lookup::{Behind, Digest, Fetch, Found, Lookup, Lookups, Next, Outcome, Ready};
 use stockhand_core::upstream::Cloud;
 use stockhand_core::{Outside, Result, lock};
@@ -127,6 +128,10 @@ impl Front {
 }
 
 impl<O: Outside + Clone + Send + Sync + 'static> Behind<Shared, Files, O> for Front {
+    fn login(&self, login: &str) -> Option<String> {
+        token_only(login)
+    }
+
     async fn lookup(&self, visit: &mut Visit<'_, Shared, Files, O>, hash: &str, login: &str) -> Result<Answer<Body>> {
         let end = Instant::now() + LOOKUP;
         let (mut asked, before) = (None, self.0.moved.load(Relaxed));

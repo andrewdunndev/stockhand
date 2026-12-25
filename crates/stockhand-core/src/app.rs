@@ -259,6 +259,13 @@ async fn route<D: Db, B: Blobs, O: Outside>(
         return Ok(refused());
     };
     let Opened { config, project } = opened.as_ref().map_err(Error::clone)?;
+    let Some(login) = cloud.login(head.login.unwrap_or_default()) else {
+        return Ok(refused());
+    };
+    let head = &Head {
+        login: Some(&login),
+        ..*head
+    };
     let audience = site.audience(name);
     let Some(identity) = who.identify(head.login, config, audience.as_deref()).await? else {
         return Ok(refused());

@@ -554,6 +554,10 @@ export const lookupProbes: Record<string, Edit[]> = {
 			let mut all = Names::default();`,
 		],
 	],
+	"a login is sent on as it came": [
+		["        token_only(login)\n", "        token_only(login).map(|_| login.into())\n"],
+	],
+	"a token may be of any length": [["(1..=LONGEST).contains(&token.len())", "!token.is_empty()"]],
 	"trees are not opened": [["for trees in [false, true] {", "for trees in [false] {"]],
 	"what names too many files is fetched": [["if all.list.len() > MAX_FILES {", "if false {"]],
 	"a tree that is too large is fetched": [["if larger(&named.trees, MAX_TREE) {", "if false {"]],
