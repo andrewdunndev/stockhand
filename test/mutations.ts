@@ -211,7 +211,7 @@ export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
 const OF_RESULT = "(SELECT value FROM results, json_each(results.files) WHERE results.hash = ?1)";
 /**
  * The same rules in crates/stockhand-core/src/, where an edit above does not find its text. That is searched in all
- * files there: SQL's names stand in sql.rs.
+ * files there and in crates/stockhand-local/src/: SQL's names stand in sql.rs.
  */
 export const rustEdits: Record<string, Edit[]> = {
 	"an empty token is a token": [[".filter(|token| !token.is_empty())", ""]],
@@ -334,6 +334,75 @@ export const rustEdits: Record<string, Edit[]> = {
 			let Some(identity) = identity.or((kind == "usage").then_some(stranger)) else {`,
 		],
 	],
+};
+
+/** Believes any certificate. */
+const GULLIBLE = `
+#[derive(Debug)]
+struct Gullible;
+impl rustls::client::danger::ServerCertVerifier for Gullible {
+    fn verify_server_cert(
+        &self, _: &rustls::pki_types::CertificateDer<'_>, _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>, _: &[u8], _: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self, _: &[u8], _: &rustls::pki_types::CertificateDer<'_>, _: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self, _: &[u8], _: &rustls::pki_types::CertificateDer<'_>, _: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        cryptography().signature_verification_algorithms.supported_schemes()
+    }
+}
+`;
+
+/** What only a site in front of a cloud has, in the Rust program alone. Its own tests must notice. */
+export const siteProbes: Record<string, Edit[]> = {
+	"an answer without an epoch counts": [["reply.epoch.as_ref().is_some_and(|epoch| !epoch.is_empty())", "true"]],
+	"an empty epoch counts": [[".is_some_and(|epoch| !epoch.is_empty())", ".is_some()"]],
+	"any 401 is the Worker's": [["401 if reply.realm.as_deref() == Some(REALM)", "401"]],
+	"a file that is too large counts as a bad answer": [["413 if upload => Some(Meaning::TooLarge),", ""]],
+	"a cloud that fails is asked again and again": [["self.away.get_or_insert(now);", "let _ = now;"]],
+	"4 bad answers in a row are needed": [["const IN_A_ROW: u32 = 3;", "const IN_A_ROW: u32 = 4;"]],
+	"bad answers need not come in a row": [["        self.bad = 0;\n", ""]],
+	"late lookups need not come in a row": [["if in_time { 0 }", "if in_time { trouble.late }"]],
+	"late lookups are not counted": [["else { trouble.late + 1 }", "else { 0 }"]],
+	"all ask when the minute is over": [["            *since = now;\n", ""]],
+	"all try a refusal again when the minute is over": [["                refusal.since = now;\n", ""]],
+	"the site does not come back": [["            self.away = None;\n", ""]],
+	"a clock that went back holds the site away": [["(0..PAUSE).contains(&(now - since))", "now - since < PAUSE"]],
+	"a 507 stops nothing": [["Meaning::Spent => vec![person]", "Meaning::Spent => vec![]"]],
+	"a 507 stops one login, not its name": [["Meaning::Spent => vec![person]", "Meaning::Spent => vec![mine]"]],
+	"a 507 stops both kinds": [["Name::Who(who.into()), upload)", "Name::Who(who.into()), false)"]],
+	"a 507 stops everyone": [["Name::Who(who.into())", "Name::Who(String::new())"]],
+	"a 401 stops one kind": [["Meaning::Stranger => vec![mine, other]", "Meaning::Stranger => vec![mine]"]],
+	"a 403 stops lookups too": [["Meaning::ReadOnly => vec![mine]", "Meaning::ReadOnly => vec![mine, other]"]],
+	"a refusal is not forgotten": [["trouble.refusals.retain(|whose, _| !turn.again.contains(whose));", ""]],
+	"the door value is not sent": [['request.header("x-door", value)', 'request.header("x-door", "")']],
+	"the debug text shows the door value": [["value.set_sensitive(true);", "value.set_sensitive(false);"]],
+	"the log shows the login": [
+		["let mut request = Request::builder()", 'eprintln!("{}", ask.login);\n let mut request = Request::builder()'],
+	],
+	"an empty door file will do": [["if value.is_empty() {", "if false {"]],
+	"any certificate will do": [
+		[
+			/\.with_provider_and_webpki_roots\(cryptography\(\)\)\s*\.map_err\(failed\)\?/,
+			`.with_tls_config(rustls::ClientConfig::builder_with_provider(Arc::new(cryptography()))
+				.with_safe_default_protocol_versions().map_err(failed)?
+				.dangerous().with_custom_certificate_verifier(Arc::new(Gullible)).with_no_client_auth())`,
+		],
+		["\nfn secret(", `${GULLIBLE}\nfn secret(`],
+	],
+	"the head of an answer has no time limit": [["if left.is_zero() {", "if false {"]],
+	"an upload has no more time than a lookup": [["(Instant::now(), UPLOAD)", "(Instant::now(), HEAD)"]],
+	"the next piece of an answer has no time limit": [["patient(body, PIECE)", "patient(body, Duration::MAX)"]],
 };
 
 /** The probes that only the scripted cases notice. Those over HTTP notice all the others. */

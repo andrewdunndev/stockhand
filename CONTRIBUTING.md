@@ -41,6 +41,10 @@ The tests ask a running program over HTTP, so that one suite can test any implem
 - `STATE`, a folder for its stores, which is empty at first and outlives a restart,
 - `KEYS_URL`, where it gets GitLab's keys instead of from gitlab.com.
 
+`test/cloud.test.ts` also gives the Rust program `CLOUD_URL` and `DOOR_FILE`. Then it is a site in front of that
+cloud: it makes its tables itself, and `POST /test/cloud` sends one request there. The cloud is the Worker behind a
+proxy that can fail, from `test/cloud.ts`. No setting of the shipped program does this yet.
+
 It must stay in the foreground, write its log to stdout or stderr, and have the projects `one`, `two`,
 `my-app`, `usage` and `old`, each with stores of its own. The suite makes the tables. Beside the paths of the
 cache it answers `POST /test`, with which a test changes settings, stores, clock and chance; `Ask` and
@@ -74,8 +78,9 @@ RACE_SEEDS=100 RACE_STEPS=2000 npm test
 A probe in `test/mutations.ts` breaks the rule, and a test must notice. The race test runs those that need
 many requests at once. `node test/probe.ts` runs the others: it changes a copy of the source and runs the
 suite there, the scripted cases for those named in `scripted`, or `test/breaker.ts` for those of the breaker.
-`node test/probe.ts rust` does the same to the Rust core, the race's mutations included. An edit that does not find
-its text there needs another in `rustEdits`.
+`node test/probe.ts rust` does the same to the Rust program, the race's mutations included. An edit that does not find
+its text there needs another in `rustEdits`. What only a site has is in `siteProbes`, and
+`node test/probe.ts rust site` runs those alone.
 
 ### Kills
 
