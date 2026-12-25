@@ -149,8 +149,10 @@ What else to know:
 - A person that you remove only from the Worker can still read what the site holds and has confirmed that day.
 - A lookup waits for the cloud for up to 8 seconds, so keep `--remote_timeout=10s`, and let your proxy wait that long.
   If the files take longer, the action is built, and the next build finds them.
-- An upload that the cloud does not take any further for 30 seconds ends with a 507. At most 64 uploads run at once,
-  and others wait up to 30 seconds for their turn.
+- An upload that the cloud does not take any further for 30 seconds ends with a 507. At most 256 uploads run at once,
+  and others wait up to 30 seconds for their turn. Each takes up to 1 MB of memory.
+- Without a container, let the program open 4096 files: `ulimit -n 4096`, or `LimitNOFILE=4096` in its unit. Each upload
+  needs three.
 - The site reaches the cloud directly, over HTTPS and never through `HTTPS_PROXY`. The cloud's certificate must come
   from a public authority.
 

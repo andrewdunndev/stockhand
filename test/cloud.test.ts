@@ -521,21 +521,46 @@ describe.skipIf(!process.env.TARGET)("a site and its cloud", () => {
 			}
 		});
 
-		it("is one of at most 64 at once, and others wait for their place", async () => {
-			cloud.fail({ wait: 2000 });
-			const all = Array.from({ length: 70 }, (_, i) => upload(`file ${i}`));
-			await until("the first are there", async () => cloud.seen.length >= 64, 10);
+		/** Begins so many uploads, a few at a time: the kernel's queue of new connections may be short. */
+		async function many(count: number, begin: (i: number) => Promise<Said>) {
+			const all: Promise<Said>[] = [];
+			while (all.length < count) {
+				all.push(begin(all.length));
+				if (all.length % 32) continue;
+				await until("they have reached the cloud", async () => (await cloud.connections()) >= all.length, 10);
+			}
+			return all;
+		}
+
+		it("is one of at most 256 at once, and others wait for their place", async () => {
+			cloud.fail({ wait: 4000, answer: { status: 200, headers: EPOCH } });
+			const all = await many(260, (i) => upload(`file ${i}`));
+			await until("the first are there", async () => cloud.seen.length >= 256, 10);
 			await new Promise((resolve) => setTimeout(resolve, 500));
-			expect(cloud.seen).toHaveLength(64);
-			expect(await Promise.all(all)).toEqual(Array(70).fill([200, ""]));
+			expect(cloud.seen).toHaveLength(256);
+			expect(await Promise.all(all)).toEqual(Array(260).fill([200, ""]));
+		});
+
+		const memory = () => {
+			const status = `/proc/${site.pid()}/status`;
+			if (existsSync(status)) return Number(/VmRSS:\s+(\d+)/.exec(readFileSync(status, "utf8"))?.[1]) * 1024;
+			return Number(execFileSync("ps", ["-o", "rss=", "-p", `${site.pid()}`], { encoding: "utf8" })) * 1024;
+		};
+
+		it("holds little of each in memory, though 256 stand still at once", async () => {
+			await upload(large("the first"));
+			const [before, body] = [memory(), Buffer.alloc(4_000_000)];
+			cloud.fail({ within: "stall" });
+			const all = await many(256, async (i) => said(await send(`cas/${sha256(`${i}`)}`, body)));
+			const files = () => readdirSync(join(site.state, "one/tmp")).length;
+			await until("all are on their way", async () => files() === 256, 20);
+			await new Promise((resolve) => setTimeout(resolve, 2000));
+			expect(memory() - before).toBeLessThan(256 * 1_000_000);
+			cloud.drop();
+			await Promise.all(all);
 		});
 
 		it("goes at the pace of a slow cloud, and does not wait in memory", async () => {
-			const memory = () => {
-				const status = `/proc/${site.pid()}/status`;
-				if (existsSync(status)) return Number(/VmRSS:\s+(\d+)/.exec(readFileSync(status, "utf8"))?.[1]) * 1024;
-				return Number(execFileSync("ps", ["-o", "rss=", "-p", `${site.pid()}`], { encoding: "utf8" })) * 1024;
-			};
 			await upload(large("the first"));
 			const body = Buffer.alloc(40_000_000, "stockhand");
 			const path = `cas/${sha256(body)}`;

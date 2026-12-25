@@ -20,7 +20,7 @@ use stockhand_core::{Error, Result, failed, lock};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::time::{Instant, Sleep, sleep, timeout};
 
-use crate::files::Body;
+use crate::files::{BUFFER, Body};
 use crate::outside::cryptography;
 use crate::server::{Reading, patient, whole};
 
@@ -99,6 +99,8 @@ impl Http {
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(IDLE)
             .pool_timer(TokioTimer::new())
+            // By itself it would hold over 400 KB of each upload.
+            .http1_max_buf_size(BUFFER)
             .build(tls);
         Ok(Http {
             client,

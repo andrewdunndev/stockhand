@@ -449,7 +449,7 @@ export const siteProbes: Record<string, Edit[]> = {
 	"a cloud that says nothing has stored it": [
 		['let outcome = if reply.outcome == "stored" {', 'let outcome = if reply.outcome != "known" {'],
 	],
-	"there is no end of uploads at once": [["const UPLOADS: usize = 64;", "const UPLOADS: usize = 640;"]],
+	"there is no end of uploads at once": [["const UPLOADS: usize = 256;", "const UPLOADS: usize = 400;"]],
 	"no upload is kept": [["if upload.keep().await {", "if false {"]],
 	"no result is kept": [["self.0.lookups.keep_result(&lookup, &body, &word).await;", "let _ = word;"]],
 	"the writer is not the cloud's": [
@@ -480,7 +480,7 @@ export const siteProbes: Record<string, Edit[]> = {
 			let (upload, passed, mut copied) =`,
 		],
 	],
-	"the copy waits in memory": [["const AHEAD: usize = 8;", "const AHEAD: usize = 80_000;"]],
+	"the copy waits in memory": [["const AHEAD: usize = 4;", "const AHEAD: usize = 80_000;"]],
 	"a copy gets only what the cloud has read": [
 		["passing.copy.is_some() && passing.left > 0", "passing.left > passing.left"],
 	],

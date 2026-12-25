@@ -25,11 +25,15 @@ const LOOKUP: Duration = Duration::from_secs(8);
 const ENOUGH: u64 = LOOKUP.as_secs() * PACE;
 /// And then for its own store.
 const LAST: Duration = Duration::from_secs(1);
-/// So many questions at once, so many uploads, and so many files.
+/// So many questions at once, and so many files.
 const QUESTIONS: usize = 64;
-const UPLOADS: usize = 64;
 const FILES: usize = 32;
-/// How long an upload waits for its place.
+/// So many uploads at once. Each Bazel opens up to 100 connections (`--remote_max_connections`), so two main jobs find a
+/// place for all of theirs. Half of the server's connections stay free for lookups. Each holds under 1 MB in memory: some buffers
+/// of `BUFFER` here and in hyper, and `AHEAD` of them for its copy.
+const UPLOADS: usize = 256;
+/// How long an upload waits for its place. That is lost time: Bazel gives up on one that stands still for its
+/// `--remote_timeout`, 60 s for a main job with the README's lines.
 const PLACE: Duration = Duration::from_secs(30);
 /// So many fills and uploads at once have trees in memory, each at most 16 MiB at a time.
 const TREES: usize = 4;

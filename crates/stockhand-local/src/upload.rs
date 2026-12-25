@@ -18,7 +18,7 @@ use tokio_util::sync::PollSender;
 use crate::files::{BUFFER, Body};
 
 /// So many pieces of the copy may wait for the disk, each of at most `BUFFER`.
-const AHEAD: usize = 8;
+const AHEAD: usize = 4;
 /// So long in all may the disk hold up one upload. Then there is no copy, and the upload goes on.
 pub const PATIENCE: Duration = Duration::from_secs(5);
 

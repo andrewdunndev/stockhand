@@ -12,6 +12,7 @@ import {
 import { createServer as createTlsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { start, temporary, WORKER } from "./server.ts";
 
 const HOST = "127.0.0.1";
@@ -148,6 +149,9 @@ export async function startCloud() {
 		fail(...next: Fault[]) {
 			faults = next;
 		},
+		connections: promisify(proxy.getConnections.bind(proxy)),
+		/** Breaks off all connections. */
+		drop: () => proxy.closeAllConnections(),
 		async stop() {
 			proxy.close();
 			proxy.closeAllConnections();
