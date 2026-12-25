@@ -152,6 +152,8 @@ What else to know:
   If the files take longer, the action is built, and the next build finds them.
 - An upload that the cloud does not take any further for 30 seconds ends with a 507. At most 256 uploads run at once,
   and others wait up to 30 seconds for their turn. Each takes up to 1 MB of memory.
+- At most 128 results at once wait for their files. More than that are not kept, and their actions are built. Together
+  they take a few MB of memory, and about 1 GB if each names 10,000 files.
 - Without a container, let the program open 4096 files: `ulimit -n 4096`, or `LimitNOFILE=4096` in its unit. Each upload
   needs three.
 - The site reaches the cloud directly, over HTTPS and never through `HTTPS_PROXY`. The cloud's certificate must come

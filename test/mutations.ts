@@ -618,6 +618,7 @@ export const lookupProbes: Record<string, Edit[]> = {
 	],
 	"what lies in this machine's buffers counts": [["const UNSENT: u64 = 512 * 1024;", "const UNSENT: u64 = 0;"]],
 	"there is no end of questions at once": [["const QUESTIONS: usize = 64;", "const QUESTIONS: usize = 640;"]],
+	"there is no end of fills at once": [["const FILLS: usize = 128;", "const FILLS: usize = 1280;"]],
 	"there is no end of files at once": [["const FILES: usize = 32;", "const FILES: usize = 320;"]],
 	"held results are served for 8 days": [["const HELD: i64 = 7;", "const HELD: i64 = 8;"]],
 	"held results are served for 6 days": [["const HELD: i64 = 7;", "const HELD: i64 = 6;"]],

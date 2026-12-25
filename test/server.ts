@@ -1,7 +1,7 @@
 // Starts and stops the program under test, and stands in for GitLab. TARGET is the command to start, and is given
 // PORT, STATE (a folder that outlives a restart) and KEYS_URL.
-import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -59,6 +59,13 @@ export const freePort = () =>
 			probe.close(() => resolve(port));
 		});
 	});
+
+/** What a process holds in memory, in bytes. */
+export function memory(pid: number) {
+	const status = `/proc/${pid}/status`;
+	if (existsSync(status)) return Number(/VmRSS:\s+(\d+)/.exec(readFileSync(status, "utf8"))?.[1]) * 1024;
+	return Number(execFileSync("ps", ["-o", "rss=", "-p", `${pid}`], { encoding: "utf8" })) * 1024;
+}
 
 export type Line = Record<string, unknown>;
 export interface Program {

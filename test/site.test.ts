@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { EPOCH, type Fault, sha256, startCloud, startSite } from "./cloud.ts";
 import { actionResult, type Named, tree } from "./messages.ts";
-import { MAIN, MIGRATIONS, sign, until } from "./server.ts";
+import { MAIN, MIGRATIONS, memory, sign, until } from "./server.ts";
 
 const DOOR = "the-door-value-0123456789";
 const HOST = "cache.test";
@@ -564,6 +564,38 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 				expect(status).toBe(404);
 				expect(seconds).toBeLessThan(9);
 			}
+		});
+	});
+
+	describe("results that wait for their files", () => {
+		/** The cloud has so many, all with these files, and `slow` is how it gives a file. Returns their keys. */
+		function many(count: number, files: Named[], slow: Fault) {
+			const keys = Array.from({ length: count }, (_, i) => sha256(`result ${i}`));
+			const body = (i: number) => actionResult(files, [], `${i}`);
+			cloud.fail(...keys.map((path, i) => ({ path, answer: { status: 200, headers: EPOCH, body: body(i) } })), slow);
+			return keys;
+		}
+
+		it("are 128 at once, more than a build looks up, and one more is a miss at once", async () => {
+			const answer = { status: 200, headers: EPOCH, body: "shared" };
+			const keys = many(140, [file("shared")], { wait: 4000, answer });
+			const all = await Promise.all(keys.map(timed));
+			const missed = all.filter(([status]) => status === 404);
+			expect(missed).toHaveLength(12);
+			for (const [, seconds] of missed) expect(seconds).toBeLessThan(3.5);
+			expect(await held("results")).toHaveLength(128);
+			expect(await errors()).toEqual(Array(12).fill("fill: too many other results wait for their files"));
+			expect(await Promise.all(keys.map((key) => look(key)))).toEqual(Array(140).fill(200));
+		});
+
+		it("hold no more than about 8 MB each in memory", async () => {
+			await look(await share("x"));
+			const files = Array.from({ length: 10_000 }, (_, i) => ({ hash: sha256(`${i}`), size: 100_000_000 }));
+			const answer = { status: 200, headers: EPOCH, body: "x".repeat(1000) };
+			const keys = many(60, files, { trickle: 1000, answer });
+			const before = memory(site.pid());
+			expect(await Promise.all(keys.map((key) => look(key)))).toEqual(Array(60).fill(404));
+			expect(memory(site.pid()) - before).toBeLessThan(60 * 10_000_000);
 		});
 	});
 

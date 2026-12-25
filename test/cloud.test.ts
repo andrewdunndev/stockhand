@@ -1,14 +1,13 @@
 // A site and its cloud: what the site sends there and when it sends nothing, and what becomes of an upload. Only the
 // Rust program can be a site.
-import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { request } from "node:http";
 import { get as httpsGet } from "node:https";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { EPOCH, type Fault, sha256, startCloud, startImpostor, startSite } from "./cloud.ts";
 import { actionResult, type Named, tree } from "./messages.ts";
-import { MAIN, MIGRATIONS, sign, until } from "./server.ts";
+import { MAIN, MIGRATIONS, memory as memoryOf, sign, until } from "./server.ts";
 
 const DOOR = "the-door-value-0123456789";
 const HOST = "cache.test";
@@ -542,11 +541,7 @@ describe.skipIf(!process.env.TARGET)("a site and its cloud", () => {
 			expect(await Promise.all(all)).toEqual(Array(260).fill([200, ""]));
 		});
 
-		const memory = () => {
-			const status = `/proc/${site.pid()}/status`;
-			if (existsSync(status)) return Number(/VmRSS:\s+(\d+)/.exec(readFileSync(status, "utf8"))?.[1]) * 1024;
-			return Number(execFileSync("ps", ["-o", "rss=", "-p", `${site.pid()}`], { encoding: "utf8" })) * 1024;
-		};
+		const memory = () => memoryOf(site.pid());
 
 		it("holds little of each in memory, though 256 stand still at once", async () => {
 			await upload(large("the first"));

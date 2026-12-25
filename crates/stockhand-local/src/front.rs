@@ -27,9 +27,14 @@ const LAST: Duration = Duration::from_secs(1);
 /// So many questions at once, and so many files.
 const QUESTIONS: usize = 64;
 const FILES: usize = 32;
-/// So many uploads at once. Each Bazel opens up to 100 connections (`--remote_max_connections`), so two main jobs find a
-/// place for all of theirs. Half of the server's connections stay free for lookups. Each holds under 1 MB in memory: some buffers
-/// of `BUFFER` here and in hyper, and `AHEAD` of them for its copy.
+/// So many results at once wait for their files. Bazel opens up to 100 connections (`--remote_max_connections`), each with
+/// one lookup, so an empty site finds a place for all of a build's. One that finds none is not kept, and its lookup is a
+/// miss. Each holds its body and the names of its files in memory: a few KB, and about 8 MB for the largest, with 10,000
+/// files. So all together hold about 1 GB at most.
+const FILLS: usize = 128;
+/// So many uploads at once. Each Bazel opens up to 100 connections, so two main jobs find a place for all of theirs.
+/// Half of the server's connections stay free for lookups. Each holds under 1 MB in memory: some buffers of `BUFFER` here
+/// and in hyper, and `AHEAD` of them for its copy.
 const UPLOADS: usize = 256;
 /// How long an upload waits for its place. That is lost time: Bazel gives up on one that stands still for its
 /// `--remote_timeout`, 60 s for a main job with the README's lines.
@@ -52,6 +57,7 @@ struct Inner {
     /// ends when it has heard.
     hearings: Mutex<HashMap<String, Receiver<bool>>>,
     asking: Arc<Semaphore>,
+    filling: Arc<Semaphore>,
     uploading: Arc<Semaphore>,
     fetching: Arc<Semaphore>,
     opening: Arc<Semaphore>,
@@ -73,6 +79,7 @@ impl Front {
             files: Joins::default(),
             hearings: Mutex::default(),
             asking: places(QUESTIONS),
+            filling: places(FILLS),
             uploading: places(UPLOADS),
             fetching: places(FILES),
             opening: places(TREES),
@@ -255,6 +262,9 @@ impl Inner {
             match found {
                 Found::Done(outcome) => outcome,
                 Found::New(new) => {
+                    let Ok(_place) = inner.filling.try_acquire() else {
+                        return lookup.failed("too many other results wait for their files");
+                    };
                     let lookup = Arc::new(lookup);
                     let files = Fetching {
                         inner: Arc::clone(&inner),
