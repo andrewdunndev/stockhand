@@ -71,8 +71,11 @@ async function vitest(project: string, change: (copy: string) => void, ...args: 
 interface Report {
 	testResults: { assertionResults: { status: string; title: string }[] }[];
 }
-// The shipped entry's own tests are about its settings, which no probe changes.
-const files = readdirSync(import.meta.dirname).filter((name) => name.endsWith(".test.ts") && name !== "worker.test.ts");
+// Not the comparison with Rust, which would notice every change of SQL, nor the shipped entry's own tests, which are
+// about its settings.
+const files = readdirSync(import.meta.dirname).filter(
+	(name) => name.endsWith(".test.ts") && !["sql.test.ts", "worker.test.ts"].includes(name),
+);
 const http = (change: (copy: string) => void) => vitest("http", change, ...files.map((name) => `test/${name}`));
 const inside = (change: (copy: string) => void) => vitest("inside", change, "test/scripted.test.ts");
 
