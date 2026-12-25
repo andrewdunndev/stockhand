@@ -109,7 +109,12 @@ export const MAIN = {
 	pipeline_source: "push",
 };
 /** `now` is the time of whoever checks the token, in seconds. */
-export const sign = (now: number, claims: object, header: Partial<JWTHeaderParameters> = {}, key = privateKey) =>
+export const sign = (
+	now: number,
+	claims: object,
+	header: Partial<JWTHeaderParameters> = {},
+	key: CryptoKey | Uint8Array = privateKey,
+) =>
 	new SignJWT({ iss: "https://gitlab.com", iat: Math.floor(now), exp: Math.floor(now) + 600, ...claims })
 		.setProtectedHeader({ alg: "RS256", kid: "k1", ...header })
 		.sign(key);
@@ -124,6 +129,8 @@ export async function start() {
 	const gitlab = { good, answer: good, asked: 0 };
 	const keys = createServer((_request, response) => {
 		gitlab.asked++;
+		// A client may ask again by itself when a connection that it used before breaks.
+		response.setHeader("Connection", "close");
 		gitlab.answer(response);
 	});
 	await new Promise<void>((resolve) => keys.listen(0, HOST, resolve));

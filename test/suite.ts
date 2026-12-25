@@ -89,6 +89,9 @@ export const age = (table: string, hash: string, days: number) =>
 export const invent = (hashes: string[], data: Uint8Array = text("")) =>
 	sql(`INSERT INTO files (hash, data, size, db, used)
 		SELECT value, x'${Buffer.from(data).toString("hex")}', 0, 500, ${DAYS} FROM json_each('${JSON.stringify(hashes)}')`);
+/** Who was counted for a request that was sampled. */
+export const counted = async (project = "one") =>
+	(await cache.ask({ project, sql: ["SELECT who FROM usage WHERE who <> '*'"] })).rows.map(({ who }) => who);
 /** The log's lines that say an error. */
 export const errors = async () => (await cache.lines()).filter((line) => line.error !== undefined);
 

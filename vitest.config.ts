@@ -4,7 +4,7 @@ import { mutate } from "./test/mutations.ts";
 
 const migrations = await readD1Migrations("./migrations");
 // These run inside the Workers runtime. All others are plain Node, and ask a running program.
-const inside = ["test/race.test.ts", "test/app.test.ts", "test/identity.test.ts"];
+const inside = ["test/race.test.ts", "test/app.test.ts"];
 
 export default defineConfig({
 	test: {
