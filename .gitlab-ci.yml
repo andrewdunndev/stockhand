@@ -198,6 +198,7 @@ rust-build:
     # On this machine's own target, since a test needs no static program.
     - cargo test --locked -p stockhand-test
     - cargo run --locked -p stockhand-test --bin race --features small -- "$RACE_SEEDS" "$RACE_STEPS"
+    - cargo run --locked -p stockhand-test --bin race --features small -- site "$RACE_SEEDS" "$RACE_STEPS"
   artifacts:
     paths:
       - dist/
@@ -209,7 +210,7 @@ rust-test:
   extends: [.node, .rust-rules]
   stage: test
   needs: [rust-build]
-  timeout: 25 minutes
+  timeout: 30 minutes
   variables:
     TARGET: $CI_PROJECT_DIR/dist/stockhand-test
     LOCAL: $CI_PROJECT_DIR/dist/stockhand
@@ -217,14 +218,18 @@ rust-test:
   script:
     - npx vitest run --project http $(ls test/*.test.ts | grep -v worker)
     - node test/kill.ts
+    - node test/kill.ts site
 
-# Breaks one rule of the Rust core at a time: a test must notice.
+# Breaks one rule of the Rust program at a time: a test must notice.
 rust-probes:
   extends: .rust-rules
   stage: test
   needs: []
   image: registry.gitlab.com/dunn.dev/pipeline/ci-rust:5
-  timeout: 60 minutes
+  timeout: 90 minutes
+  parallel:
+    matrix:
+      - PROBES: [core, site, lookup]
   variables:
     CARGO_HOME: $CI_PROJECT_DIR/.cargo
     npm_config_cache: $CI_PROJECT_DIR/.npm
@@ -255,7 +260,7 @@ rust-probes:
     # Gets the toolchain once. The probes run side by side, and would get in each other's way.
     - cargo --version
   script:
-    - node test/probe.ts rust
+    - node test/probe.ts rust "$PROBES"
 
 # The image starts without a shell or a loader, and is the version it says. For a tag it is the pushed one, before it
 # is signed; else it is built here from the program of rust-build, as the release will.
@@ -303,7 +308,7 @@ real-bazel:
       "https://github.com/bazelbuild/bazel/releases/download/$BAZEL/bazel-$BAZEL-linux-x86_64"
     - echo "$SHA256  /tmp/bazel-$BAZEL" | sha256sum -c
     - chmod 755 "/tmp/bazel-$BAZEL"
-    - node test/bazel/run.ts "/tmp/bazel-$BAZEL"
+    - node test/bazel/run.ts $ROWS "/tmp/bazel-$BAZEL"
 
 # The same rows for the Rust program.
 rust-bazel:
@@ -311,3 +316,9 @@ rust-bazel:
   needs: [rust-build]
   variables:
     TARGET: $CI_PROJECT_DIR/dist/stockhand-test
+
+# And others for it as a site: Bazel, the site, a proxy that counts and fails, and the Worker.
+rust-bazel-site:
+  extends: rust-bazel
+  variables:
+    ROWS: site
