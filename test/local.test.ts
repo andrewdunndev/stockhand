@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, connect } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -70,6 +70,21 @@ const runs = ({ lines }: Program) => lines.filter(({ kind }) => kind === "timer"
 /** What a path answers in JSON. */
 const json = async (url: string, sent?: RequestInit) =>
 	(await (await fetch(url, sent)).json()) as Record<string, unknown>;
+
+/** Sends all of a body before it looks for an answer, as a slow client does. An early end of the connection breaks it. */
+async function stubborn(path: string, headers: object, body: Uint8Array): Promise<string> {
+	const socket = connect(port, "127.0.0.1");
+	const head = { Host: "cache", Connection: "close", "Content-Length": body.length, ...headers };
+	const lines = Object.entries(head).map(([name, value]) => `${name}: ${value}\r\n`);
+	socket.write(`PUT ${path} HTTP/1.1\r\n${lines.join("")}\r\n`);
+	await new Promise<void>((resolve, reject) => {
+		socket.on("error", reject);
+		socket.write(body, () => resolve());
+	});
+	let answer = "";
+	for await (const piece of socket) answer += piece;
+	return answer;
+}
 
 /** The program with a stand-in for GitLab, and the header of a job that may write. */
 async function writable(settings: object = {}) {
@@ -206,11 +221,10 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 		it("runs early for want of room, but not again at once, and shows the refusal of a large upload", async () => {
 			const { program, headers } = await writable({ projects: { one: { ...ONE, max_bytes: 1_000_000 } } });
 			const body = new Uint8Array(5_000_000);
-			const send = () => fetch(`${program.base}/one/cas/${sha256(body)}`, { method: "PUT", body, headers });
-			const answer = await send();
-			expect([answer.status, await answer.text()]).toEqual([507, expect.stringContaining("raise it or wait")]);
+			const send = () => stubborn(`/one/cas/${sha256(body)}`, headers, body);
+			expect(await send()).toMatch(/^HTTP\/1.1 507 .*raise it or wait/s);
 			await until("the run is logged", async () => runs(program).length, 10);
-			expect((await send()).status).toBe(507);
+			expect(await send()).toMatch(/^HTTP\/1.1 507 /);
 			await new Promise((resolve) => setTimeout(resolve, 500));
 			expect(runs(program)).toHaveLength(1);
 		});
