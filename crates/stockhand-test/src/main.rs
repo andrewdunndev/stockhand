@@ -1,5 +1,6 @@
 //! The shipped program with a test's hands on it, as `test/worker.ts` is the Worker's. `Ask` and `Told` there say what
-//! `POST /test` takes and gives.
+//! `POST /test` takes and gives. With `CLOUD_URL` it is a site in front of that cloud, and `Question` in `test/cloud.ts`
+//! says what `POST /test/cloud` takes.
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
@@ -16,12 +17,15 @@ use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
 use stockhand_core::app::{Defaults, Site, open, tick};
 use stockhand_core::identity::Gitlab;
+use stockhand_core::upstream::{Ask, Cloud, Said};
 use stockhand_core::{Blobs, Error, Outside, Result, Row, failed};
+use stockhand_local::cloud::{Door, Http};
 use stockhand_local::database::{Database, Shared, run};
 use stockhand_local::files::{Body, Files};
 use stockhand_local::outside::World;
 use stockhand_local::program;
 use stockhand_local::server::{self, Answer};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -48,6 +52,7 @@ struct Bench {
     ahead: Arc<AtomicI64>,
     keys_url: String,
     who: Gitlab<Outer>,
+    cloud: Option<Cloud<Http>>,
 }
 
 /// The world with the plan's clock and chance, and with a stand-in for GitLab.
@@ -104,11 +109,17 @@ impl Bench {
     }
 
     async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Answer {
-        if request.uri().path() != "/test" {
+        let cloud = self.cloud.as_ref().filter(|_| request.uri().path() == "/test/cloud");
+        if request.uri().path() != "/test" && cloud.is_none() {
             return server::respond(&self.site(), &self.who, &self.out(), request, |_| {}).await;
         }
         let body = request.into_body().collect().await.unwrap().to_bytes();
-        match self.tell(&serde_json::from_slice(&body).unwrap()).await {
+        let ask = serde_json::from_slice(&body).unwrap();
+        let told = match cloud {
+            Some(cloud) => Ok(pass_on(cloud, &ask, &self.out()).await),
+            None => self.tell(&ask).await,
+        };
+        match told {
             Ok(told) => server::text(200, told.to_string()),
             Err(error) => server::text(500, error.0),
         }
@@ -162,6 +173,38 @@ impl Bench {
     }
 }
 
+/// Sends one request to the cloud, as a lookup or an upload of a site does.
+async fn pass_on(cloud: &Cloud<Http>, ask: &Json, out: &Outer) -> Json {
+    let text = |key: &str| ask[key].as_str().unwrap_or_default();
+    let upload = ask["body"].as_str().map(|body| {
+        let bytes: Body = Box::new(std::io::Cursor::new(body.to_string()));
+        (body.len() as u64, bytes)
+    });
+    let request = Ask {
+        project: "one",
+        kind: text("kind"),
+        hash: text("hash"),
+        login: text("login"),
+        upload,
+    };
+    match cloud.ask(text("who"), request, out).await {
+        Said::Away => json!({ "said": "away" }),
+        Said::Bad(reason) => json!({ "said": "bad", "words": reason }),
+        Said::Paused(status, words) => json!({ "said": "paused", "status": status, "words": words }),
+        Said::Answer(meaning, mut reply) => {
+            let mut body = vec![];
+            let read = reply.body.read_to_end(&mut body).await;
+            json!({
+                "said": format!("{meaning:?}"),
+                "status": reply.status,
+                "words": reply.words,
+                "outcome": reply.outcome,
+                "body": read.map_or_else(|error| format!("broken: {error}"), |_| String::from_utf8(body).unwrap()),
+            })
+        }
+    }
+}
+
 /// Runs texts of one or more statements in one transaction. Returns what the last one found.
 fn script(database: &mut Database, texts: Vec<String>) -> Result<Vec<Row>> {
     let ran = database.transaction(|connection, tick| {
@@ -182,6 +225,14 @@ async fn bench() -> Result<()> {
     let setting = |name: &str| std::env::var(name).map_err(|_| Error(format!("set {name}")));
     let (state, keys_url) = (setting("STATE")?, setting("KEYS_URL")?);
     let port = setting("PORT")?.parse().map_err(failed)?;
+    let cloud = match std::env::var("CLOUD_URL") {
+        Ok(url) => {
+            let door = std::env::var("DOOR_FILE").ok();
+            let door = door.map(|path| Door::read(&path)).transpose()?;
+            Some(Cloud::new(Http::new(&url, door)?))
+        }
+        Err(_) => None,
+    };
     let ahead = Arc::new(AtomicI64::new(0));
     let mut stores = BTreeMap::new();
     for name in PROJECTS {
@@ -189,7 +240,11 @@ async fn bench() -> Result<()> {
         let files = Files::open(&folder)?;
         let ahead = Arc::clone(&ahead);
         let clock = Box::new(move || World::default().now() / 1000 + ahead.load(Relaxed));
-        let database = Database::open(&folder.join("db.sqlite"), clock)?;
+        let mut database = Database::open(&folder.join("db.sqlite"), clock)?;
+        // The suite makes the tables of a program without a cloud, but knows nothing of a site's.
+        if cloud.is_some() {
+            database.migrate()?;
+        }
         stores.insert(name, (Shared::new(database), files));
     }
     let outer = Outer {
@@ -208,6 +263,7 @@ async fn bench() -> Result<()> {
         ahead,
         keys_url,
         who: Gitlab::new(outer),
+        cloud,
     });
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(failed)?;
     server::listen(listener, World::default(), CancellationToken::new(), move |request| {

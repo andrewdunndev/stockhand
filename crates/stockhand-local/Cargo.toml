@@ -17,6 +17,7 @@ stockhand-core.workspace = true
 getrandom.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
+hyper-rustls.workspace = true
 hyper-util.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
