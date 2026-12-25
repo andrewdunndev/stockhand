@@ -107,8 +107,9 @@ cache. Do not use `--remote_cache_header`: Bazel 8.9.0 does not send it to a cac
 - To change the value, let the rule accept both for a while: `[*] in {"<old>" "<new>"}`.
 - Give each [site in front of the Worker](local.md#in-front-of-a-cloud) a value of its own, so that you can withdraw
   one. The rule then lists them all, as in the line above. A site reads its value only when it starts. To change it, let
-  the rule accept both, replace the secret with `sudo podman secret create --replace stockhand-door -`, restart the
-  site, and take the old value out of the rule.
+  the rule accept both, replace the secret with
+  `sudo sh -c 'cat | podman secret create --replace stockhand-door -'`, restart the site, and take the old value out of
+  the rule.
 
 CI tests that Bazel 9.4.0 and 8.9.0 send the header and the login with every request, from the first one
 on. The rules themselves were not tried on a live domain, nor whether every plan accepts these expressions.

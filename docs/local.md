@@ -126,10 +126,11 @@ To set one up, first [install the Worker](../README.md#install). Then follow the
 3. Take `readers`, `ci_rules`, `farm` and `removed` of each project from the Worker's settings, and change them in both
    places from then on. Give `max_bytes` at least the Worker's number, or the site is full before the cloud is. Leave
    out `max_requests`, `max_rows` and `max_puts`: they would hold here as well.
-4. Store the door value as a secret. This waits for the value, then Enter and Ctrl-D:
+4. Store the door value as a secret. This waits for the value, then Enter and Ctrl-D. Podman 5.7 and older take it only
+   from a pipe, so `cat` reads it:
 
    ```sh
-   sudo podman secret create stockhand-door -
+   sudo sh -c 'cat | podman secret create stockhand-door -'
    ```
 
    Then add this line under `[Container]` in `stockhand.container`:
