@@ -620,6 +620,17 @@ export const lookupProbes: Record<string, Edit[]> = {
 	],
 };
 
+/** Those of the two above that the race of a site must notice too. */
+export const siteMutations: Record<string, Edit[]> = Object.fromEntries(
+	[
+		"a known result is stored",
+		"a result is stored before its files",
+		"an epoch is good for ever",
+		"it does not matter under which epoch a result was confirmed",
+		"what the store has now is not looked at again",
+	].map((name) => [name, { ...siteProbes, ...lookupProbes }[name]]),
+);
+
 /** The probes that only the scripted cases notice. Those over HTTP notice all the others. */
 export const scripted = new Set([
 	"a lost object's row goes before a result that names it",

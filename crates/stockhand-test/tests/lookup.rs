@@ -119,7 +119,9 @@ fn bench(file: &[u8]) -> Bench {
     let stores = stores();
     let cloud = Rc::new(Cloud::default());
     cloud.epoch.replace("e1".into());
-    cloud.result.replace(sized_result(&sha256(file), file.len()));
+    cloud
+        .result
+        .replace(sized_result(&[(sha256(file), file.len())], &[], ""));
     cloud.file.replace(file.into());
     cloud.says.set((200, ""));
     Bench {
