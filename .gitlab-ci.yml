@@ -246,10 +246,14 @@ rust-probes:
       paths:
         - .npm/
       policy: pull
+  before_script:
+    # The image has Rust, and no Node.
+    - command -v mise >/dev/null || (curl -fsSL https://mise.run | sh)
+    - export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+    - mise install
+    - npm ci --ignore-scripts --prefer-offline
   script:
-    - mise install node
-    - mise exec node -- npm ci --ignore-scripts --prefer-offline
-    - mise exec node -- node test/probe.ts rust
+    - node test/probe.ts rust
 
 # The image starts without a shell or a loader, and is the version it says. For a tag it is the pushed one, before it
 # is signed; else it is built here from the program of rust-build, as the release will.
