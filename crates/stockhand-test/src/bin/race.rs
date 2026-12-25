@@ -826,8 +826,11 @@ impl Behind<Port, Port, Actor> for Front {
         login: &str,
     ) -> Result<Answer<Vec<u8>>> {
         let upload = Lookup::new(visit, hash, login);
-        let (answer, word) = self.lookups.pass_result(&upload, &body).await?;
-        if let Some(word) = word {
+        let before = self.lookups.before(&upload).await;
+        let (answer, reply) = self.lookups.pass_result(&upload, &body).await?;
+        if let (Some(before), Some(reply)) = (before, reply)
+            && let Some(word) = self.lookups.word(&upload, before, reply).await
+        {
             self.lookups.keep_result(&upload, &body, &word).await;
         }
         Ok(answer)

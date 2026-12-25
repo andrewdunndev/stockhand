@@ -2,6 +2,7 @@
 // files. The clock of the site goes on by leaps, and the cloud's does not.
 import { renameSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { EPOCH, type Fault, sha256, startCloud, startSite } from "./cloud.ts";
 import { actionResult, type Named, tree } from "./messages.ts";
@@ -94,9 +95,9 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 		return response.status;
 	}
 	/** Beside the status, how many seconds it took. */
-	async function timed(key: string) {
+	async function timed(key: string, login = ANN) {
 		const start = Date.now();
-		return [await look(key), (Date.now() - start) / 1000];
+		return [await look(key, login), (Date.now() - start) / 1000];
 	}
 	const later = (seconds: number) => site.ask({ ahead: (site.plan().ahead ?? 0) + seconds });
 	const held = async (table: string) =>
@@ -579,7 +580,7 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 		it("are 128 at once, more than a build looks up, and one more is a miss at once", async () => {
 			const answer = { status: 200, headers: EPOCH, body: "shared" };
 			const keys = many(140, [file("shared")], { wait: 4000, answer });
-			const all = await Promise.all(keys.map(timed));
+			const all = await Promise.all(keys.map((key) => timed(key)));
 			const missed = all.filter(([status]) => status === 404);
 			expect(missed).toHaveLength(12);
 			for (const [, seconds] of missed) expect(seconds).toBeLessThan(3.5);
@@ -625,7 +626,7 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			await look(keys[3]);
 			await later(DAY);
 			cloud.fail({ trickle: 200 });
-			const all = await Promise.all(keys.slice(0, 3).map(timed));
+			const all = await Promise.all(keys.slice(0, 3).map((key) => timed(key)));
 			for (const [status, seconds] of all) {
 				expect(status).toBe(404);
 				expect(seconds).toBeLessThan(9);
@@ -703,7 +704,7 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 				// The buffers of the system are full by then.
 				await new Promise((resolve) => setTimeout(resolve, 2000));
 				const [other = "", ...late] = names.map(sha256).reverse();
-				expect((await Promise.all(late.map(timed))).map(([status]) => status)).toEqual([404, 404, 404]);
+				expect((await Promise.all(late.map((key) => timed(key)))).map(([status]) => status)).toEqual([404, 404, 404]);
 				cloud.fail();
 				return (await look(other)) === 200;
 			}
@@ -753,6 +754,84 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			expect(await look(x), "it hears the new one").toBe(200);
 			cloud.fail({ answer: { status: 403 } });
 			for (let i = 0; i < 4; i++) expect([await look(x), await look(y)]).toEqual([200, 404]);
+		});
+	});
+
+	describe("a site whose own store stands still", () => {
+		/** Nobody else gets at its database meanwhile. */
+		async function stalled<T>(what: () => Promise<T>) {
+			const db = new DatabaseSync(join(site.state, "one/db.sqlite"));
+			db.exec("BEGIN IMMEDIATE");
+			try {
+				return await what();
+			} finally {
+				db.exec("ROLLBACK");
+				db.close();
+			}
+		}
+		// Each request is counted too.
+		beforeEach(() => site.ask({ chance: 0 }));
+		afterEach(() => site.ask({ chance: 1 }));
+
+		it("ends each lookup within 9 s", async () => {
+			const key = await share("x");
+			cloud.fail({ path: sha256("a file of x"), wait: 500 });
+			const filling = timed(key);
+			await arrived(2);
+			const all = await stalled(async () => {
+				const first = timed(key, BOB);
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				return Promise.all([filling, first, timed(sha256("y"))]);
+			});
+			for (const [status, seconds] of all) {
+				expect([404, 503]).toContain(status);
+				expect(seconds).toBeLessThan(9.5);
+			}
+		});
+
+		it("does not read on for a lookup whose time is over", async () => {
+			const [first, second] = await stalled(async () => {
+				const first = timed(sha256("x"));
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				return Promise.all([first, timed(sha256("y"))]);
+			});
+			// The second had to wait for the first, and has never seen the store.
+			expect(first[0]).toBe(503);
+			expect(second[0]).toBe(404);
+			expect(second[1]).toBeLessThan(9.5);
+		});
+
+		it("hands on the cloud's 200 to an upload", async () => {
+			const headers = { Authorization: await job(site.now()) };
+			const send = async (path: string, body: string | Uint8Array<ArrayBuffer>) => {
+				const start = Date.now();
+				const sent = await fetch(`${site.base()}/one/${path}`, { method: "PUT", body, headers });
+				return [sent.status, sent.headers.get("X-Stockhand-Outcome"), (Date.now() - start) / 1000];
+			};
+			const soon = expect.toSatisfy((seconds: number) => seconds < 8.5, "within 8.5 s");
+			for (const [path, body] of [
+				[`ac/${sha256("x")}`, actionResult([])],
+				[`cas/${sha256("a file")}`, "a file"],
+			] as const) {
+				await stalled(async () => {
+					const sent = send(path, body);
+					await until("the cloud has it", async () => cloud.seen.length, 3);
+					expect(await sent).toEqual([200, "stored", soon]);
+				});
+				cloud.seen.length = 0;
+			}
+
+			// Also when it stands still only after the question, and another request is before this one.
+			cloud.fail({ method: "PUT", wait: 1000 });
+			const sent = send(`ac/${sha256("y")}`, actionResult([]));
+			await arrived(1);
+			await stalled(async () => {
+				const other = look(sha256("z"));
+				expect(await sent).toEqual([200, "stored", soon]);
+				await other;
+			});
+			await later(60);
+			expect([await look(sha256("x")), await look(sha256("y"))]).toEqual([200, 200]);
 		});
 	});
 

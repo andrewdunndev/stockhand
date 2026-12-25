@@ -7,6 +7,13 @@ use crate::sql::sql;
 use crate::upstream::{Ask, Flaw, Meaning, Reply, Said, Upstream};
 use crate::{Blobs, Db, Error, Outside, Result, Stmt};
 
+/// The day and the epoch's changes when an upload was about to be sent, and the time.
+pub struct Before {
+    day: i64,
+    changes: i64,
+    began: i64,
+}
+
 impl<U: Upstream> Lookups<U> {
     /// Sends a file on. If the answer is a 200, the cloud has it.
     pub async fn pass_file<D, B, O: Outside, S>(
@@ -39,34 +46,50 @@ impl<U: Upstream> Lookups<U> {
         }
     }
 
-    /// Sends a result on. Gives the cloud's word on it if it is to be kept here too.
-    pub async fn pass_result<D: Db, B, O: Outside, S>(
+    /// What the site must know before it sends a result on, or it cannot tell what the answer is worth.
+    pub async fn before<D: Db, B, O: Outside>(&self, upload: &Lookup<D, B, O>) -> Option<Before> {
+        let read = Stmt::new(sql!("SELECT ${TODAY} AS today, changes FROM cloud"));
+        match run(&upload.project.db, read).await {
+            Ok(rows) => rows.rows.first().map(|row| Before {
+                day: row.int("today"),
+                changes: row.int("changes"),
+                began: upload.out.now(),
+            }),
+            Err(Error(error)) => {
+                upload.failed(&error);
+                None
+            }
+        }
+    }
+
+    /// Sends a result on. The cloud's own answer comes with the client's if it has an epoch.
+    pub async fn pass_result<D, B, O: Outside, S>(
         &self,
         upload: &Lookup<D, B, O>,
         body: &[u8],
-    ) -> Result<(Answer<S>, Option<Word>)> {
-        let p = upload.visit();
-        let before = Stmt::new(sql!("SELECT ${TODAY} AS today, changes FROM cloud"));
-        let before = run(&p.project.db, before).await;
-        let began = p.out.now();
+    ) -> Result<(Answer<S>, Option<Reply<U::Body>>)> {
         let bytes = self.cloud.whole(body.to_vec());
         let (answer, reply) = self.pass(upload, "ac", body.len() as u64, bytes).await?;
-        let Some(reply) = reply else {
-            return Ok((answer, None));
-        };
         if answer.status == 200 {
-            self.stored(&p.project.name, &upload.hash);
+            self.stored(&upload.project.name, &upload.hash);
         }
+        Ok((answer, reply))
+    }
+
+    /// Takes over the epoch of the cloud's answer. Gives its word on the result if that is to be kept here too.
+    pub async fn word<D: Db, B, O: Outside>(
+        &self,
+        upload: &Lookup<D, B, O>,
+        before: Before,
+        reply: Reply<U::Body>,
+    ) -> Option<Word> {
+        let Before { day, changes, began } = before;
+        let p = upload.visit();
         let word = async {
-            let before = before?;
-            let Some(row) = before.rows.first() else {
-                return Ok(None);
-            };
-            let (day, changes) = (row.int("today"), row.int("changes"));
             let epoch = reply.epoch.unwrap_or_default();
             let change = self.hear(&p, &epoch, changes, began).await?;
             // The first result stays there, and this one may be another. The next lookup gets the first.
-            let kept = answer.status == 200 && reply.outcome == "stored";
+            let kept = reply.status == 200 && reply.outcome == "stored";
             let kept = kept && !p.project.removed.contains(&reply.writer);
             Ok(change.filter(|_| kept).map(|change| Word {
                 day,
@@ -76,11 +99,10 @@ impl<U: Upstream> Lookups<U> {
             }))
         };
         // The cloud's answer stands, whatever goes wrong here.
-        let word = word.await.unwrap_or_else(|Error(error)| {
+        word.await.unwrap_or_else(|Error(error)| {
             upload.failed(&error);
             None
-        });
-        Ok((answer, word))
+        })
     }
 
     /// Stores a result that the cloud has just stored. Without its files it is left to the next lookup.

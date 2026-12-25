@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use stockhand_core::cache::{Answer, Visit};
+use stockhand_core::cache::{Answer, Counts, Visit, count, epoch};
 use stockhand_core::identity::token_only;
 use stockhand_core::lookup::{Behind, Digest, Fetch, Found, Lookup, Lookups, Next, Outcome, Ready};
 use stockhand_core::upstream::Cloud;
@@ -22,7 +22,7 @@ use crate::upload::{PATIENCE, Upload};
 
 /// How long a lookup waits for the cloud. Bazel gives up after the 10 s of `--remote_timeout`.
 const LOOKUP: Duration = Duration::from_secs(8);
-/// And then for its own store.
+/// And then for its own store. An upload waits as long for what it reads there before the cloud is asked, and for the epoch.
 const LAST: Duration = Duration::from_secs(1);
 /// So many questions at once, and so many files.
 const QUESTIONS: usize = 64;
@@ -160,7 +160,10 @@ impl<O: Outside + Clone + Send + Sync + 'static> Behind<Shared, Files, O> for Fr
             }
         };
         let answer = timeout_at(end + LAST, self.0.lookups.finish(visit, hash, ready)).await;
-        answer.unwrap_or_else(|_| Ok(Answer::new(404, "the cache was too slow to look")))
+        answer.unwrap_or_else(|_| {
+            visit.late = true;
+            Ok(Answer::new(404, "the cache was too slow to look"))
+        })
     }
 
     async fn put_file(
@@ -211,13 +214,36 @@ impl<O: Outside + Clone + Send + Sync + 'static> Behind<Shared, Files, O> for Fr
             return Ok(busy());
         };
         let lookup = Lookup::new(visit, hash, login);
-        let (answer, word) = self.0.lookups.pass_result(&lookup, &body).await?;
-        if let Some(word) = word
-            && let Ok(_room) = timeout(PATIENCE, self.0.opening.acquire()).await
-        {
-            self.0.lookups.keep_result(&lookup, &body, &word).await;
-        }
+        let lookups = &self.0.lookups;
+        let slow = |_| {
+            lookup.failed("the database was too slow to keep an upload");
+        };
+        let before = timeout(LAST, lookups.before(&lookup)).await;
+        let before = before.map_err(slow).ok().flatten();
+        let (answer, reply) = lookups.pass_result(&lookup, &body).await?;
+        let keep = async {
+            if let (Some(before), Some(reply)) = (before, reply)
+                && let Some(word) = lookups.word(&lookup, before, reply).await
+            {
+                let _room = self.0.opening.acquire().await;
+                lookups.keep_result(&lookup, &body, &word).await;
+            }
+        };
+        // If it is given up, the next lookup does the rest.
+        let _ = timeout(PATIENCE, keep).await.map_err(slow);
         Ok(answer)
+    }
+
+    /// Nobody waits for that, since the store may be slow.
+    async fn count(&self, visit: &Visit<'_, Shared, Files, O>, add: Counts) {
+        let visit = Lookup::new(visit, "", "");
+        tokio::spawn(async move { count(&visit.visit(), add).await });
+    }
+
+    /// The answer stands, so it goes without a header that takes too long.
+    async fn epoch(&self, visit: &Visit<'_, Shared, Files, O>) -> Result<Option<String>> {
+        let most = if visit.late { Duration::ZERO } else { LAST };
+        Ok(timeout(most, epoch(visit)).await.ok().and_then(Result::ok))
     }
 }
 

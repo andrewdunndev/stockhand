@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value as Json, json};
 
 use crate::cache::{
-    Answer, Body, Counts, MAX_RESULT, Project, SAMPLE, Visit, condition, count, epoch, get_file, is_spent, long_result,
-    maintain, wants_room,
+    Answer, Body, Counts, MAX_RESULT, Project, SAMPLE, Visit, condition, get_file, is_spent, long_result, maintain,
+    wants_room,
 };
 use crate::config::{self, Config};
 use crate::identity::{Access, Gitlab, Identify};
@@ -279,6 +279,7 @@ async fn route<D: Db, B: Blobs, O: Outside>(
         max_rows_day: identity.max_rows_day,
         out,
         seen: None,
+        late: false,
     };
     let answer = match hash {
         None => usage::usage(&visit).await,
@@ -301,10 +302,11 @@ async fn route<D: Db, B: Blobs, O: Outside>(
             refused: if_so(status == 507),
             agreed: if_so(agreed),
         };
-        count(&visit, add).await;
+        cloud.count(&visit, add).await;
     }
     let answer = answer?;
-    headers.push(("X-Stockhand-Epoch", epoch(&visit).await?));
+    let epoch = cloud.epoch(&visit).await?;
+    headers.extend(epoch.map(|epoch| ("X-Stockhand-Epoch", epoch)));
     Ok(answer)
 }
 

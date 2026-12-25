@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use serde_json::{Value as Json, json};
 
 use crate::cache::{
-    Answer, Body, Fault, MAX_FILES, MAX_RESULT, MAX_TREE, Names, Project, Visit, batch, closed, count_rows, get_result,
-    limits, look, not_stored, open_trees, put_file, put_result, run,
+    Answer, Body, Counts, Fault, MAX_FILES, MAX_RESULT, MAX_TREE, Names, Project, Visit, batch, closed, count,
+    count_rows, epoch, get_result, limits, look, not_stored, open_trees, put_file, put_result, run,
 };
 pub use crate::result::Digest;
 use crate::result::{Malformed, Read, read_result};
@@ -56,6 +56,14 @@ pub trait Behind<D: Db, B: Blobs, O: Outside> {
     ) -> Result<Answer<B::Body>> {
         put_result(visit, hash, &body).await
     }
+    /// Adds an answered request to the month's count.
+    async fn count(&self, visit: &Visit<'_, D, B, O>, add: Counts) {
+        count(visit, add).await;
+    }
+    /// The epoch for the answer's header. None if the store does not tell it in time.
+    async fn epoch(&self, visit: &Visit<'_, D, B, O>) -> Result<Option<String>> {
+        epoch(visit).await.map(Some)
+    }
 }
 
 impl<D: Db, B: Blobs, O: Outside> Behind<D, B, O> for () {}
@@ -96,6 +104,18 @@ impl<D: Db, B: Blobs, O: Outside, C: Behind<D, B, O>> Behind<D, B, O> for Option
             None => ().put_result(visit, hash, body, login).await,
         }
     }
+    async fn count(&self, visit: &Visit<'_, D, B, O>, add: Counts) {
+        match self {
+            Some(cloud) => cloud.count(visit, add).await,
+            None => ().count(visit, add).await,
+        }
+    }
+    async fn epoch(&self, visit: &Visit<'_, D, B, O>) -> Result<Option<String>> {
+        match self {
+            Some(cloud) => cloud.epoch(visit).await,
+            None => ().epoch(visit).await,
+        }
+    }
 }
 
 /// A lookup or an upload that can outlive its client. It has a login, so it is not for the log.
@@ -134,6 +154,7 @@ impl<D, B, O> Lookup<D, B, O> {
             max_rows_day: self.max_rows_day,
             out: &self.out,
             seen: None,
+            late: false,
         }
     }
 

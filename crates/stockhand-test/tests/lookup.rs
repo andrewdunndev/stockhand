@@ -186,8 +186,11 @@ impl Behind<Stores, Disk, Quiet> for Bench {
         login: &str,
     ) -> Result<Answer<Vec<u8>>> {
         let lookup = Lookup::new(visit, hash, login);
-        let (answer, word) = self.lookups.pass_result(&lookup, &body).await?;
-        if let Some(word) = word {
+        let before = self.lookups.before(&lookup).await;
+        let (answer, reply) = self.lookups.pass_result(&lookup, &body).await?;
+        if let (Some(before), Some(reply)) = (before, reply)
+            && let Some(word) = self.lookups.word(&lookup, before, reply).await
+        {
             self.lookups.keep_result(&lookup, &body, &word).await;
         }
         Ok(answer)

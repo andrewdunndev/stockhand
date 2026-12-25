@@ -440,15 +440,15 @@ export const siteProbes: Record<string, Edit[]> = {
 		["answer.as_ref().is_ok_and(|answer| answer.status == 200) {", "answer.is_ok() {"],
 	],
 	"a result is stored though the cloud refused it": [
-		['answer.status == 200 && reply.outcome == "stored"', "answer.status == 200 || reply.outcome.is_empty()"],
+		['reply.status == 200 && reply.outcome == "stored"', "reply.status == 200 || reply.outcome.is_empty()"],
 	],
-	"a known result is stored": [['answer.status == 200 && reply.outcome == "stored"', "answer.status == 200"]],
+	"a known result is stored": [['reply.status == 200 && reply.outcome == "stored"', "reply.status == 200"]],
 	"a cloud that says nothing has stored it": [
 		['let outcome = if reply.outcome == "stored" {', 'let outcome = if reply.outcome != "known" {'],
 	],
 	"there is no end of uploads at once": [["const UPLOADS: usize = 256;", "const UPLOADS: usize = 400;"]],
 	"no upload is kept": [["if upload.keep().await {", "if false {"]],
-	"no result is kept": [["self.0.lookups.keep_result(&lookup, &body, &word).await;", "let _ = word;"]],
+	"no result is kept": [["lookups.keep_result(&lookup, &body, &word).await;", "let _ = word;"]],
 	"the writer is not the cloud's": [
 		["                writer: reply.writer,\n", '                writer: "anna".into(),\n'],
 	],
@@ -594,6 +594,17 @@ export const lookupProbes: Record<string, Edit[]> = {
 		],
 	],
 	"a lookup has no time limit": [["Instant::now() + LOOKUP;", "Instant::now() + 9 * LOOKUP;"]],
+	"the epoch is read though the time is over": [["            visit.late = true;\n", ""]],
+	"an answer waits until it is counted": [
+		["tokio::spawn(async move { count(&visit.visit(), add).await });", "count(&visit.visit(), add).await;"],
+	],
+	"an upload is not sent before its own store answers": [
+		["timeout(LAST, lookups.before(", "timeout(100 * LAST, lookups.before("],
+	],
+	"its own store may hold up an upload": [["timeout(PATIENCE, keep)", "timeout(100 * PATIENCE, keep)"]],
+	"an upload fails without its own epoch": [
+		["Ok(timeout(most, epoch(visit)).await.ok().and_then(Result::ok))", "let _ = most;\n epoch(visit).await.map(Some)"],
+	],
 	"a late lookup is not counted": [["cloud.looked_up(false, visit.out);", ""]],
 	"a late lookup counts though much has come": [["asked.is_some() && moved < ENOUGH", "asked.is_some()"]],
 	"a cloud that trickles is not away": [["asked.is_some() && moved < ENOUGH", "asked.is_some() && moved == 0"]],

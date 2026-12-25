@@ -161,7 +161,7 @@ An unknown project gets the same 401 as a wrong token, so that names do not leak
 
 | Header | On | Meaning |
 | --- | --- | --- |
-| `X-Stockhand-Epoch` | Every answer to a valid token but a 503 | Changes when results may have gone that were served before: when `removed` changes, and when an emptying starts or ends |
+| `X-Stockhand-Epoch` | Every answer to a valid token but a 503, or one of [a site](local.md#in-front-of-a-cloud) whose own store is too slow | Changes when results may have gone that were served before: when `removed` changes, and when an emptying starts or ends |
 | `X-Stockhand-Outcome` | A 200 to an upload | `stored`, or `known` if it was there already. A `known` result may differ from the one that was sent: the first stays |
 | `X-Stockhand-Writer` | A result, sent or fetched | The member who stored it. Absent if unknown |
 | `X-Stockhand-Confirmed` | The same | The member who confirmed it, or `!` if a different result came. Absent if neither |
