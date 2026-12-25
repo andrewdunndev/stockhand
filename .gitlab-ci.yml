@@ -158,6 +158,8 @@ rust-build:
     # A program that needs a loader would not start on an empty image.
     - "! ldd dist/stockhand 2>&1 | grep -F '=>'"
     - dist/stockhand --version
+    # On this machine's own target, since a test needs no static program.
+    - cargo test --locked -p stockhand-test
   artifacts:
     paths:
       - dist/

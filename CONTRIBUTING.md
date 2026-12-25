@@ -36,7 +36,9 @@ cache it answers `POST /test`, with which a test changes settings, stores, clock
 `WITHOUT=d1-bill` leaves out the two cases about rows as D1 bills them.
 
 Two files run inside the Workers runtime instead, since they decide the order of the calls to the stores:
-the race test and `test/scripted.test.ts`. `test/worker.test.ts` is about the shipped Worker's own settings.
+the race test and `test/scripted.test.ts`. Rust has the same scripted cases in
+`crates/stockhand-test/tests/scripted.rs`; `cargo test -p stockhand-test` runs them. `test/worker.test.ts`
+is about the shipped Worker's own settings.
 
 CI runs the race for longer. These are its numbers on a merge request; on main it uses `RACE_SEEDS=500`:
 
