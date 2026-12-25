@@ -41,6 +41,11 @@ const spend = (who: string, column: "requests" | "rows", number: number) =>
 const signed = async (header: Partial<JWTHeaderParameters>, key: CryptoKey | Uint8Array = privateKey) =>
 	basic(await sign(cache.now(), { aud: audience(), job_id: "7", ...MAIN }, header, key));
 
+it("refuses an empty token, also when the settings have its hash", async () => {
+	await set({ readers: [{ name: "ann", sha256: sha256("") }] });
+	expect(await get(basic(""))).toBe(401);
+});
+
 describe("a CI job's ID token", () => {
 	it("lets a push to protected main write and read, and logs the job", async () => {
 		const main = await job();

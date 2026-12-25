@@ -159,6 +159,10 @@ export const probes: Record<string, Edit[]> = {
 };
 
 export const otherProbes: Record<string, { file: string; edits: Edit[] }> = {
+	"an empty token is a token": {
+		file: "identity.ts",
+		edits: [["if (!token) return null;", "if (token === null) return null;"]],
+	},
 	"any runner may write": { file: "identity.ts", edits: [["&& (!farm || member)", ""]] },
 	"a listed runner needs no write rule": {
 		file: "identity.ts",
@@ -206,6 +210,7 @@ const OF_RESULT = "(SELECT value FROM results, json_each(results.files) WHERE re
  * files there: SQL's names stand in sql.rs.
  */
 export const rustEdits: Record<string, Edit[]> = {
+	"an empty token is a token": [[".filter(|token| !token.is_empty())", ""]],
 	"the minimum age is 0": [["const GRACE: i64 = 2;", "const GRACE: i64 = 0;"]],
 	"files are evicted before results": [
 		[

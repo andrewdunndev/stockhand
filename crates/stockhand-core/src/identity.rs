@@ -68,7 +68,7 @@ struct Keys {
 
 impl<O: Outside> Identify for Gitlab<O> {
     async fn identify(&self, login: Option<&str>, config: &Config, audience: Option<&str>) -> Result<Option<Identity>> {
-        let Some(token) = login.and_then(password) else {
+        let Some(token) = login.and_then(password).filter(|token| !token.is_empty()) else {
             return Ok(None);
         };
         let hash = sha256(token.as_bytes());
