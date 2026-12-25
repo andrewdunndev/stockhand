@@ -271,7 +271,7 @@ mod an_answer_from_before_the_last_change_of_the_epoch {
         assert_eq!(bench.get(ACTION), 200);
         bench.stores.sql("UPDATE results SET asked = asked - 1", &[]);
         assert_eq!(overtaken(&bench), 404);
-        let good = "SELECT hash FROM results WHERE epoch = 'e2'";
+        let good = "SELECT hash FROM results WHERE change = 2";
         assert_eq!(bench.stores.sql(good, &[]), [[OTHER.into()]]);
     }
 
@@ -303,7 +303,7 @@ fn an_epoch_that_comes_back_makes_no_older_answer_count() {
     let bench = bench(b"a");
     assert_eq!(bench.get(ACTION), 200);
     bench.stores.sql("UPDATE results SET asked = asked - 1", &[]);
-    // A miss: of a result, `Word::note` would see the same.
+    // A miss: a result would not be served for its old change either.
     let result = bench.cloud.result.take();
     let other = bench.clone();
     bench.cloud.meanwhile.replace(Some(Box::new(move || {
@@ -313,6 +313,22 @@ fn an_epoch_that_comes_back_makes_no_older_answer_count() {
     bench.get(ACTION);
     assert_eq!(bench.stores.sql("SELECT hash FROM results", &[]), [[ACTION.into()]]);
     assert_eq!(bench.get(ACTION), 200, "the miss is not remembered");
+}
+
+#[test]
+fn an_epoch_that_comes_back_brings_no_older_result_back() {
+    let bench = bench(b"a");
+    assert_eq!(bench.get(ACTION), 200);
+    // A member is removed, and the cloud deletes what it wrote. Then it is let back in.
+    bench.cloud.result.take();
+    for epoch in ["e2", "e1"] {
+        bench.cloud.epoch.replace(epoch.into());
+        assert_eq!(bench.put(OTHER).status, 200);
+    }
+    assert_eq!(bench.epoch(), [["e1".into(), Value::Int(3)]]);
+    bench.asked();
+    assert_eq!([bench.get(OTHER), bench.asked() as u16], [200, 0]);
+    assert_eq!([bench.get(ACTION), bench.asked() as u16], [404, 1], "it is asked about");
 }
 
 #[test]

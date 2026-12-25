@@ -64,17 +64,16 @@ impl<U: Upstream> Lookups<U> {
             };
             let (day, changes) = (row.int("today"), row.int("changes"));
             let epoch = reply.epoch.unwrap_or_default();
-            let current = self.hear(&p, &epoch, changes, began).await?;
+            let change = self.hear(&p, &epoch, changes, began).await?;
             // The first result stays there, and this one may be another. The next lookup gets the first.
             let kept = answer.status == 200 && reply.outcome == "stored";
-            let word = Word {
+            let kept = kept && !p.project.removed.contains(&reply.writer);
+            Ok(change.filter(|_| kept).map(|change| Word {
                 day,
-                epoch,
-                changes,
+                change,
                 writer: reply.writer,
                 confirmed: reply.confirmed,
-            };
-            Ok(Some(word).filter(|word| kept && current && !p.project.removed.contains(&word.writer)))
+            }))
         };
         // The cloud's answer stands, whatever goes wrong here.
         let word = word.await.unwrap_or_else(|Error(error)| {

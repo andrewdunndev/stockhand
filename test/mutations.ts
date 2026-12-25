@@ -504,8 +504,11 @@ export const lookupProbes: Record<string, Edit[]> = {
 	],
 	"midnight takes away what was just confirmed": [["let since = since.unwrap_or(day);", "let since = day;"]],
 	"it does not matter under which epoch a result was confirmed": [
-		["iif(results.epoch = cloud.epoch, asked, 0)", "ifnull(asked, 0)"],
-		["results.epoch = cloud.epoch\n", "1\n"],
+		["iif(results.change = cloud.changes, asked, 0)", "ifnull(asked, 0)"],
+		["results.change = cloud.changes\n", "1\n"],
+	],
+	"an epoch that came back makes older results good": [
+		["results.change = cloud.changes", "(cloud.changes - results.change) % 2 = 0", 2],
 	],
 	"an epoch is good for ever": [["within(heard.map(|(_, at)| at), now, HEARD)", "heard.is_some()"]],
 	"good results do not wait for the epoch": [["(good && heard)", "good"]],
@@ -514,10 +517,12 @@ export const lookupProbes: Record<string, Edit[]> = {
 		["if *heard.borrow() {", "if *heard.borrow() || heard.has_changed().is_err() {"],
 	],
 	"an old answer brings the old epoch back": [["WHERE changes = ?2 AND epoch <> ?1", "WHERE ?2 = ?2 AND epoch <> ?1"]],
-	"an old answer counts": [["if !current {", "if false {"]],
+	"an old answer counts": [
+		["let Some(change) = change else {", "let Some(change) = change.or(Some(seen.changes)) else {"],
+	],
 	"an epoch that came back makes an old answer count": [["AND changes <= ?2 + 1 AS counts", "AND ?2 = ?2 AS counts"]],
 	"an epoch that came back makes the result of a long fill good": [
-		["iif(changes <= ?7 + 1, ?4, '')", "iif(?7 = ?7, ?4, '')"],
+		["change = ?4,", "change = (SELECT changes + 0 * ?4 FROM cloud),"],
 	],
 	"a 404 leaves the result": [['DELETE FROM results WHERE hash = ?1")', 'DELETE FROM results WHERE hash = ?1 AND 0")']],
 	"a changed result stays": [
@@ -573,12 +578,12 @@ export const lookupProbes: Record<string, Edit[]> = {
 	],
 	"an upload does not hear the epoch": [
 		[
-			"let current = self.hear(&p, &epoch, changes, began).await?;\n            //",
-			"let current = true;\n            //",
+			"let change = self.hear(&p, &epoch, changes, began).await?;\n            //",
+			"let change = Some(changes);\n            //",
 		],
 	],
 	"an upload is kept though the epoch has changed": [
-		["kept && current && !p.project", "(kept || current) && kept && !p.project"],
+		["change.filter(|_| kept)", "change.or(Some(changes)).filter(|_| kept)"],
 	],
 	"a cloud that is full wakes the timer here": [["answer.from != Some(CLOUD) && all", "all"]],
 	"a fill ends with the time of its lookup": [
@@ -602,7 +607,7 @@ export const lookupProbes: Record<string, Edit[]> = {
 	"there is no end of files at once": [["const FILES: usize = 32;", "const FILES: usize = 320;"]],
 	"held results are served for 8 days": [["const HELD: i64 = 7;", "const HELD: i64 = 8;"]],
 	"held results are served for 6 days": [["const HELD: i64 = 7;", "const HELD: i64 = 6;"]],
-	"a held result of an older epoch is served": [["results.epoch = cloud.epoch\n", "1\n"]],
+	"a held result of an older epoch is served": [["results.change = cloud.changes\n", "1\n"]],
 	"what the store has now is not looked at again": [
 		["if still.rows.is_empty() { not_stored() }", "if false { not_stored() }"],
 	],
@@ -626,6 +631,7 @@ export const siteMutations: Record<string, Edit[]> = Object.fromEntries(
 		"a known result is stored",
 		"a result is stored before its files",
 		"an epoch is good for ever",
+		"an epoch that came back makes older results good",
 		"it does not matter under which epoch a result was confirmed",
 		"what the store has now is not looked at again",
 	].map((name) => [name, { ...siteProbes, ...lookupProbes }[name]]),

@@ -110,7 +110,7 @@ describe.skipIf(!process.env.TARGET)("a site and its cloud", () => {
 	const twice = async (what: () => Promise<Said>) => [await what(), await what()];
 
 	it("makes its tables by itself, and D1 has none of them", async () => {
-		const columns = `SELECT name FROM pragma_table_info('results') WHERE name IN ('asked', 'epoch')`;
+		const columns = `SELECT name FROM pragma_table_info('results') WHERE name IN ('asked', 'change')`;
 		expect((await site.ask({ sql: [columns] })).rows).toHaveLength(2);
 		expect((await site.ask({ sql: ["SELECT * FROM cloud"] })).rows).toEqual([{ epoch: "", changes: 0 }]);
 		expect((await cloud.worker.ask({ sql: [columns] })).rows).toEqual([]);

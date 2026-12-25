@@ -198,13 +198,12 @@ pub struct New {
     named: Read,
     word: Word,
 }
-/// Under which epoch and on which day it was given, and whose the result is there.
+/// When it was given, and whose the result is there.
 pub struct Word {
     /// The day on which the question or the upload was sent, so that midnight cannot stretch it.
     pub(crate) day: i64,
-    pub(crate) epoch: String,
-    /// How often the epoch had changed before that.
-    pub(crate) changes: i64,
+    /// How often the epoch had changed when the site heard it.
+    pub(crate) change: i64,
     pub(crate) writer: String,
     pub(crate) confirmed: String,
 }
@@ -300,7 +299,7 @@ impl<U: Upstream> Lookups<U> {
     ) -> Result<Look> {
         let read = Stmt::new(sql!(
             "SELECT now.*, changes, ${TODAY} AS today, results.hash IS NOT NULL AS held,
-            iif(results.epoch = cloud.epoch, asked, 0) AS asked FROM ${STATE} AS now, cloud
+            iif(results.change = cloud.changes, asked, 0) AS asked FROM ${STATE} AS now, cloud
             LEFT JOIN results ON hash = ?2 AND writer NOT IN ${REMOVED} AND NOT emptying"
         ))
         .bind(limits(p, 10))
@@ -356,7 +355,7 @@ impl<U: Upstream> Lookups<U> {
         };
         // Since the store was made right, the result may have made place for another, or the epoch may have changed.
         let still = Stmt::new(sql!(
-            "SELECT 1 FROM results, cloud WHERE hash = ?1 AND body = ?2 AND results.epoch = cloud.epoch
+            "SELECT 1 FROM results, cloud WHERE hash = ?1 AND body = ?2 AND results.change = cloud.changes
             AND asked >= ifnull(?3, ${TODAY} - ?4)"
         ))
         .bind(hash)
@@ -413,15 +412,15 @@ impl<U: Upstream> Lookups<U> {
         if meaning == Meaning::Stranger {
             return done(refused(status, reply.words));
         }
-        let current = self.hear(&p, &epoch, seen.changes, began).await?;
+        let change = self.hear(&p, &epoch, seen.changes, began).await?;
         heard(true);
         if !matches!(meaning, Meaning::Good | Meaning::Missing) {
             return done(refused(status, reply.words));
         }
         // The epoch has changed since the question was sent, so this answer says nothing. The lookup asks again.
-        if !current {
+        let Some(change) = change else {
             return done(Outcome::Settled);
-        }
+        };
         if meaning == Meaning::Missing {
             if asking.alone() {
                 let gone = Stmt::new(sql!("DELETE FROM results WHERE hash = ?1")).bind(hash.as_str());
@@ -449,8 +448,7 @@ impl<U: Upstream> Lookups<U> {
         };
         let word = Word {
             day: seen.day,
-            epoch,
-            changes: seen.changes,
+            change,
             writer: reply.writer,
             confirmed: reply.confirmed,
         };
@@ -461,15 +459,15 @@ impl<U: Upstream> Lookups<U> {
     }
 
     /// Takes over the epoch of an answer, unless it has changed since its request began: `changes` is from before that.
-    /// Returns whether the answer counts: it has the epoch that the site knows now. After more than one change that says
-    /// nothing, since an old epoch comes back when a member is no longer removed.
+    /// Returns how often it has changed by now if the answer counts: it has the epoch that the site knows now. After more
+    /// than one change that says nothing, since an old epoch comes back when a member is no longer removed.
     pub(crate) async fn hear<D: Db, B, O>(
         &self,
         p: &Visit<'_, D, B, O>,
         epoch: &str,
         changes: i64,
         began: i64,
-    ) -> Result<bool> {
+    ) -> Result<Option<i64>> {
         let [_, after] = batch(
             &p.project.db,
             [
@@ -487,7 +485,7 @@ impl<U: Upstream> Lookups<U> {
         )
         .await?;
         let Some(row) = after.rows.first().filter(|row| row.is("counts")) else {
-            return Ok(false);
+            return Ok(None);
         };
         let changes = row.int("changes");
         let mut known = lock(&self.known);
@@ -496,7 +494,7 @@ impl<U: Upstream> Lookups<U> {
         if changes >= heard.0 {
             *heard = (changes, began);
         }
-        Ok(true)
+        Ok(Some(changes))
     }
 
     /// Stores a result of the cloud, after every file that it names.
@@ -697,19 +695,17 @@ impl Word {
         Ok(noted.changes != 0)
     }
 
-    /// Writes it down for the result with this body. As in `hear`, it does not count after more than one change.
+    /// Writes it down for the result with this body. If the epoch has changed since, the result stays due.
     pub(crate) fn note(&self, hash: &str, body: &[u8]) -> Stmt {
         Stmt::new(sql!(
-            "UPDATE results SET asked = ?3, epoch = (SELECT iif(changes <= ?7 + 1, ?4, '') FROM cloud), writer = ?5,
-            confirmed = ?6 WHERE hash = ?1 AND body = ?2"
+            "UPDATE results SET asked = ?3, change = ?4, writer = ?5, confirmed = ?6 WHERE hash = ?1 AND body = ?2"
         ))
         .bind(hash)
         .bind(body)
         .bind(self.day)
-        .bind(self.epoch.as_str())
+        .bind(self.change)
         .bind(self.writer.as_str())
         .bind(self.confirmed.as_str())
-        .bind(self.changes)
     }
 }
 

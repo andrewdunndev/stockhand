@@ -125,6 +125,8 @@ struct Given {
     body: Vec<u8>,
     asked: i64,
     epoch: String,
+    /// The last of the epochs that the site knew then.
+    known: usize,
 }
 impl Cloud {
     /// An old one comes back when a member is let back in, as the Worker's does.
@@ -580,6 +582,7 @@ impl World {
         let mut guard = store.cloud.borrow_mut();
         let cloud = &mut *guard;
         let epoch = cloud.epoch();
+        let known = store.seen.borrow().epochs.len().saturating_sub(1);
         let (action, removed) = (ask.hash.to_string(), cloud.removed.contains(&ask.login));
         let mut give = |body: &[u8]| {
             cloud.given.push(Given {
@@ -587,6 +590,7 @@ impl World {
                 body: body.into(),
                 asked,
                 epoch: epoch.clone(),
+                known,
             });
         };
         let writer = if ask.login == "ci" { "" } else { ask.login };
@@ -712,13 +716,16 @@ impl World {
     }
 
     /// Whether a site may have served this. The cloud must have given it on the day of the lookup or later, or in the 7
-    /// days before if it gives no good answers now, under an epoch that the site knew during the lookup. And the cloud
-    /// itself must have had that epoch 5 minutes before the lookup or later.
+    /// days before if it gives no good answers now, under an epoch that the site knew during the lookup and that has not
+    /// gone and come back since. And the cloud itself must have had that epoch 5 minutes before the lookup or later.
     fn stands(&self, store: &Store, action: &str, body: &[u8], since: &Since, unsure: bool) -> bool {
         let (seen, cloud) = (store.seen.borrow(), store.cloud.borrow());
         // The clock may be set back by 2 seconds.
         let day = (since.now - 2) / DAY - if unsure { 7 } else { 0 };
-        let known = &seen.epochs[since.epoch..];
+        let known = |given: &Given| {
+            let mut all = seen.epochs.iter().enumerate().skip(since.epoch);
+            all.any(|(at, epoch)| *epoch == given.epoch && at <= given.known + 1)
+        };
         let ends = cloud.epochs.iter().skip(1).map(|(end, _)| *end).chain([i64::MAX]);
         let lately: Vec<_> = cloud
             .epochs
@@ -727,7 +734,7 @@ impl World {
             .filter(|(_, end)| *end >= since.now - 302)
             .collect();
         cloud.given.iter().any(|given| {
-            let same = given.action == action && given.body == body && known.contains(&given.epoch);
+            let same = given.action == action && given.body == body && known(given);
             let heard = unsure || lately.iter().any(|((_, epoch), _)| *epoch == given.epoch);
             same && heard && (given.asked + 2) / DAY >= day
         })
