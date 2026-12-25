@@ -150,7 +150,7 @@ interface Build {
 	spawns: Spawn[];
 	hits: number;
 	seen: Seen[];
-	/** To the program, if nothing stood between. */
+	/** To the program. The proxy opens one for each request, which shows that they are counted. */
 	connections: number;
 	seconds: number;
 }
@@ -242,7 +242,7 @@ async function build(login: string, args: string[] = [], plan: Plan = {}, during
 	const abandon = new AbortController();
 	const command = ["test", "//...", ...COMMON, `--execution_log_json_file=${spawnLog}`, ...args];
 	const clients = new Set<string>();
-	const watch = plan.straight ? setInterval(noteConnections, 100, clients) : undefined;
+	const watch = setInterval(noteConnections, 100, clients);
 	const both = [run(login, command, abandon.signal), during()] as const;
 	const [{ code, output }] = await Promise.all(both)
 		.catch(async (error) => {
@@ -268,7 +268,7 @@ async function build(login: string, args: string[] = [], plan: Plan = {}, during
 		Object.groupBy(seen, (one) => `${one.method} ${one.path.split("/")[2]} ${one.status}`),
 	);
 	console.log(
-		`  ${seconds} s, exit ${code}, ${hits} of ${spawns.length} hits, ${seen.length} requests:`,
+		`  ${seconds} s, exit ${code}, ${hits} of ${spawns.length} hits, ${clients.size} connections, ${seen.length} requests:`,
 		statuses.map(([kind, all]) => `${all?.length} ${kind}`).join(", "),
 	);
 	for (const line of new Set(warnings)) console.log(`  | ${line.slice(0, 700)}`);
