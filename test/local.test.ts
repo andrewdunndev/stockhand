@@ -1,6 +1,6 @@
 // The program for one site as it is shipped, for what the suite cannot show: its settings, its start and its end, its
 // timer and its metrics. LOCAL is its path. Beside it stands stockhand-test, which with arguments is the same program
-// but gets GitLab's keys from KEYS_URL, so that a test can sign what may write.
+// but gets GitLab's keys from KEYS_URL, so that a test can sign what may write, and finds a site's cloud at CLOUD_URL.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
@@ -9,6 +9,7 @@ import { type AddressInfo, connect } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { startCloud, startImpostor } from "./cloud.ts";
 import { freePort, jwk, keySet, launch, MAIN, MIGRATIONS, type Program, sign, temporary, until } from "./server.ts";
 
 const { LOCAL = "" } = process.env;
@@ -17,7 +18,7 @@ const basic = (password: string) => ({ Authorization: `Basic ${btoa(`login:${pas
 const PATH = `cas/${"a".repeat(64)}`;
 const ONE = {
 	readers: [{ name: "ann", sha256: sha256("ann's token") }],
-	ci_rules: [{ issuer: "https://gitlab.com", claims: MAIN, access: "write" }],
+	ci_rules: [{ issuer: "https://gitlab.com", claims: MAIN, access: "write" as const }],
 };
 const ann = { headers: basic("ann's token") };
 const now = () => Math.floor(Date.now() / 1000);
@@ -87,12 +88,12 @@ async function stubborn(path: string, headers: object, body: Uint8Array): Promis
 }
 
 /** The program with a stand-in for GitLab, and the header of a job that may write. */
-async function writable(settings: object = {}) {
+async function writable(settings: object = {}, env = {}) {
 	const keys = createServer((_request, response) => response.end(keySet(jwk)));
 	await new Promise<void>((resolve) => keys.listen(0, "127.0.0.1", resolve));
 	keys.unref();
 	const KEYS_URL = `http://127.0.0.1:${(keys.address() as AddressInfo).port}/`;
-	const program = await run(settings, `${LOCAL}-test`, { KEYS_URL });
+	const program = await run(settings, `${LOCAL}-test`, { KEYS_URL, ...env });
 	return { program, headers: basic(await sign(now(), claims)) };
 }
 
@@ -101,7 +102,11 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 		it.each<[string, string, string]>([
 			["no JSON", "{", "this is not JSON"],
 			["a list", "[]", "the settings must be a JSON object"],
-			["an unknown key", '{"projets": {}}', "only the keys host, listen, metrics, data, projects, not projets"],
+			[
+				"an unknown key",
+				'{"projets": {}}',
+				"only the keys host, listen, metrics, data, upstream, projects, not projets",
+			],
 			["no project", "{}", "no project is configured, add one to projects"],
 			["an empty list of projects", '{"projects": {}}', "no project is configured, add one to projects"],
 			["projects in a list", '{"projects": [{}]}', "projects must be a JSON object"],
@@ -111,6 +116,36 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 			["a number as host", '{"host": 1, "projects": {"one": {}}}', "host must be a text"],
 			["a port alone", '{"listen": "8080", "projects": {"one": {}}}', "listen must be an IP address and a port"],
 			["a name to listen on", '{"metrics": "a:1", "projects": {"one": {}}}', "metrics must be an IP address"],
+			[
+				"a cloud without a name",
+				'{"upstream": {}, "projects": {"one": {}}}',
+				"upstream needs host, the name of the cloud",
+			],
+			[
+				"a cloud that is a list",
+				'{"host": "a", "upstream": [], "projects": {"one": {}}}',
+				"upstream must be a JSON object",
+			],
+			[
+				"an address of the cloud",
+				'{"host": "a", "upstream": {"url": "b"}, "projects": {"one": {}}}',
+				"upstream has only the key door_file, not url",
+			],
+			[
+				"an address as host",
+				'{"host": "https://a", "upstream": {}, "projects": {"one": {}}}',
+				"host must be the name of the cloud alone",
+			],
+			[
+				"a number as door file",
+				'{"host": "a", "upstream": {"door_file": 1}, "projects": {"one": {}}}',
+				"door_file must be the path of a file",
+			],
+			[
+				"a door file that is not there",
+				'{"host": "a", "upstream": {"door_file": "/dev/null/door"}, "projects": {"one": {}}}',
+				"the door value in /dev/null/door cannot be read",
+			],
 			["data that is no folder", '{"data": "/dev/null/data", "projects": {"one": {}}}', "cannot use /dev/null/data"],
 		])("refuses %s", (_what, settings, reason) => {
 			writeFileSync(file, settings);
@@ -150,6 +185,15 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 				mistake("ci_rules must be a list", { project: "three" }),
 				mistake("project two: it has only the keys", { project: "two" }),
 			]);
+		});
+
+		it("refuses a door value that cannot be one, and does not show it", () => {
+			const door_file = join(folder, "door");
+			writeFileSync(door_file, "a secret of two words");
+			write({ upstream: { door_file } });
+			const { status, text } = command("serve", file);
+			expect([status, text]).toEqual([2, expect.stringContaining(`the door value in ${door_file} must be`)]);
+			expect(text).not.toContain("secret");
 		});
 
 		it("says at start that CI needs a host", async () => {
@@ -288,6 +332,79 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 		});
 	});
 
+	describe("in front of a cloud", () => {
+		const DOOR = "the-door-value-0123456789";
+		const SAYS = "the cloud gave no usable answer: ";
+		let settings: { upstream: object; metrics: string };
+		beforeEach(async () => {
+			const door_file = join(folder, "door");
+			writeFileSync(door_file, `${DOOR}\n`);
+			settings = { upstream: { door_file }, metrics: `127.0.0.1:${await freePort()}` };
+		});
+		const put = async (base: string, body: string, headers: Record<string, string>) => {
+			const sent = await fetch(`${base}/one/cas/${sha256(body)}`, { method: "PUT", body, headers });
+			return [sent.status, (await sent.text()).trimEnd()];
+		};
+
+		it("sends uploads there, and says so when it is away", async () => {
+			const cloud = await startCloud();
+			try {
+				await cloud.worker.ask({ host: "cache.example.com", projects: { one: ONE }, sql: MIGRATIONS });
+				const { program, headers } = await writable(settings, { CLOUD_URL: cloud.url });
+				const metrics = async () => (await (await fetch(`http://${settings.metrics}/metrics`)).text()).split("\n");
+				expect(await metrics()).toContain("stockhand_cloud_away 0");
+
+				expect(await put(program.base, "a file", headers)).toEqual([200, ""]);
+				expect((await cloud.worker.ask({ sql: ["SELECT hash FROM files"] })).rows).toEqual([
+					{ hash: sha256("a file") },
+				]);
+				expect(cloud.seen.map(({ headers }) => headers["x-door"])).toEqual([DOOR]);
+				expect((await fetch(`${program.base}/one/ac/${sha256("x")}`, ann)).status).toBe(404);
+
+				cloud.fail({ answer: { status: 403, body: "blocked" } });
+				for (let i = 0; i < 3; i++) {
+					const words = `${SAYS}it answered 403, and not as the cache does`;
+					expect(await put(program.base, `${i}`, headers)).toEqual([507, words]);
+				}
+				const health = await fetch(`${program.base}/healthz`);
+				expect(health.status, "a site is made for that").toBe(200);
+				const lines = await metrics();
+				expect(lines).toEqual(
+					expect.arrayContaining([
+						"# TYPE stockhand_cloud_requests_total counter",
+						'stockhand_cloud_requests_total{project="one",kind="ac",method="GET",status="404"} 1',
+						'stockhand_cloud_requests_total{project="one",kind="cas",method="PUT",status="200"} 1',
+						'stockhand_cloud_requests_total{project="one",kind="cas",method="PUT",status="none"} 3',
+						"stockhand_cloud_away 1",
+					]),
+				);
+				expect(program.lines.filter(({ kind }) => kind === "cloud")).toHaveLength(1);
+				for (const text of [program.output(), await health.text(), lines.join()]) {
+					for (const secret of [DOOR, headers.Authorization.replace("Basic ", "")]) expect(text).not.toContain(secret);
+				}
+			} finally {
+				await cloud.stop();
+			}
+		});
+
+		it("looks for it at https and its own name, and trusts no certificate that it cannot check", async () => {
+			const impostor = await startImpostor();
+			try {
+				// The program that ships, which has no other place to look.
+				const { base, lines, output } = await run({ ...settings, host: impostor.url.replace("https://", "") });
+				for (let i = 0; i < 4; i++) {
+					expect((await fetch(`${base}/one/ac/${sha256(`${i}`)}`, ann)).status).toBe(404);
+				}
+				const away = { kind: "cloud", error: expect.stringMatching(/^the cloud is away, .*certificate/i) };
+				expect(lines.filter(({ kind }) => kind === "cloud")).toEqual([away]);
+				expect(output()).not.toContain(DOOR);
+				expect(impostor.seen).toEqual([]);
+			} finally {
+				impostor.stop();
+			}
+		});
+	});
+
 	describe("watching", () => {
 		it("answers for a container's health check", async () => {
 			write({});
@@ -318,6 +435,7 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 			);
 			const last = lines.find((line) => line.startsWith("stockhand_last_run_timestamp_seconds{"));
 			expect(Math.abs(Number(last?.split(" ")[1]) - now())).toBeLessThan(30);
+			expect(lines.filter((line) => line.includes("cloud"))).toEqual([]);
 			expect((await fetch(`http://${address}/one/${PATH}`, ann)).status).toBe(404);
 		});
 	});

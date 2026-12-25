@@ -469,7 +469,7 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			const key = sha256("x");
 			const { headers } = await send(`cas/${sha256("a")}`, "a");
 			const epoch = { "X-Stockhand-Epoch": headers.get("X-Stockhand-Epoch") ?? "" };
-			cloud.fail({ wait: 1000, answer: { status: 404, headers: epoch } });
+			cloud.fail({ method: "GET", wait: 1000, answer: { status: 404, headers: epoch } });
 			const found = look(key);
 			await arrived(1);
 			await share("x");
@@ -525,10 +525,11 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			await Promise.all(fills);
 
 			const all = Array.from({ length: 200 }, (_, i) => timed(sha256(`unknown ${i}`)));
-			cloud.seen.length = 0;
-			await arrived(64);
+			// Files of the results above may still be asked for.
+			const questions = () => cloud.seen.filter(({ path }) => path.includes("/ac/")).length - results.length;
+			await until("they have arrived", async () => questions() >= 64, 10);
 			await new Promise((resolve) => setTimeout(resolve, 500));
-			expect(cloud.seen).toHaveLength(64);
+			expect(questions()).toBe(64);
 			for (const [status, seconds] of await Promise.all(all)) {
 				expect(status).toBe(404);
 				expect(seconds).toBeLessThan(9);

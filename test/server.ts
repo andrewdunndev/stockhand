@@ -63,6 +63,7 @@ export const freePort = () =>
 export type Line = Record<string, unknown>;
 export interface Program {
 	base: string;
+	pid: number;
 	/** All that it wrote. */
 	output: () => string;
 	/** Every JSON object that it wrote on a line of its own. */
@@ -121,7 +122,7 @@ export async function launch(command: string[], port: number, env: Record<string
 		running.delete(child);
 		return child.exitCode;
 	};
-	return { base, output: () => output, lines, stop, end };
+	return { base, pid: child.pid as number, output: () => output, lines, stop, end };
 }
 
 // --- GitLab's stand-in: a key made here, and the key set.
@@ -206,6 +207,7 @@ export async function start(target = TARGET, env: Record<string, string> = {}) {
 		/** The program's clock, in seconds. */
 		now: () => Date.now() / 1000 + (plan.ahead ?? 0),
 		base: () => program.base,
+		pid: () => program.pid,
 		output: () => program.output(),
 		/** What was logged since `forget`. */
 		async lines(): Promise<Line[]> {

@@ -404,6 +404,96 @@ export const siteProbes: Record<string, Edit[]> = {
 	"an upload has no more time than a lookup": [["(Instant::now(), UPLOAD)", "(Instant::now(), HEAD)"]],
 	"the text of a refusal has no time limit": [["timeout(PIECE, some.read", "timeout(100 * PIECE, some.read"]],
 	"the next piece of an answer has no time limit": [["patient(body, PIECE)", "patient(body, Duration::MAX)"]],
+	"an upload may stand still for minutes": [
+		["const UPLOAD: Duration = Duration::from_secs(30);", "const UPLOAD: Duration = Duration::from_secs(300);"],
+	],
+	"an upload that waits for its client counts as a slow cloud": [
+		[
+			"turn.cloud = polled.is_ready().then(|| (Instant::now(), UPLOAD));",
+			"if polled.is_ready() {\n turn.cloud = Some((Instant::now(), UPLOAD));\n }",
+		],
+	],
+	"a client that breaks off counts as a bad cloud": [
+		["Some(why) => Failure::Client(why),", "Some(why) => Failure::Cloud(why),"],
+	],
+	"the clients that break off are counted": [
+		["return Said::Broken(why),", "{\n count(None);\n return Said::Broken(why)\n }"],
+	],
+	"a cloud that fails makes a 503": [["Ok((Answer::new(507, why), None))", "Ok((Answer::new(503, why), None))"]],
+	"a refusal has no words": [
+		["_ => (said(reply.status, reply.words.clone()),", "_ => (said(reply.status, String::new()),"],
+	],
+	"the site refuses what it cannot store": [
+		[
+			"        let answer = inner.lookups.pass_file(",
+			'        if let Ok(kept) = visit.project.db.clone().with(|db| db.batch(vec![stockhand_core::Stmt::new("SELECT 1 FROM state WHERE full")])).await && !kept.results.iter().all(|one| one.rows.is_empty()) {\n return Ok(busy());\n }\n        let answer = inner.lookups.pass_file(',
+		],
+	],
+	"a file is stored before the cloud's word": [
+		[
+			"        self.left = self.left.saturating_sub(piece.len() as u64);\n",
+			"        self.left = self.left.saturating_sub(piece.len() as u64);\n        let ends = self.left == 0;\n",
+		],
+		[
+			"            self.give(piece.to_vec());\n        }\n",
+			"            self.give(piece.to_vec());\n        }\n        if ends && let Some(copy) = &mut self.copy && copy.pieces.poll_reserve(cx).is_ready() {\n            let _ = copy.pieces.send_item(vec![]);\n            self.copy = None;\n        }\n",
+		],
+	],
+	"a file is stored though the cloud refused it": [
+		["answer.as_ref().is_ok_and(|answer| answer.status == 200) {", "answer.is_ok() {"],
+	],
+	"a result is stored though the cloud refused it": [
+		['answer.status == 200 && reply.outcome == "stored"', "answer.status == 200 || reply.outcome.is_empty()"],
+	],
+	"a known result is stored": [['answer.status == 200 && reply.outcome == "stored"', "answer.status == 200"]],
+	"a cloud that says nothing has stored it": [
+		['let outcome = if reply.outcome == "stored" {', 'let outcome = if reply.outcome != "known" {'],
+	],
+	"there is no end of uploads at once": [["const UPLOADS: usize = 64;", "const UPLOADS: usize = 640;"]],
+	"no upload is kept": [["if upload.keep().await {", "if false {"]],
+	"no result is kept": [["self.0.lookups.keep_result(&lookup, &body, &word).await;", "let _ = word;"]],
+	"the writer is not the cloud's": [
+		["                writer: reply.writer,\n", '                writer: "anna".into(),\n'],
+	],
+	"an older result stays though the cloud has another": [
+		["DELETE FROM results WHERE hash = ?1 AND body <> ?2", "DELETE FROM results WHERE hash = ?1 AND body <> ?2 AND 0"],
+	],
+	"a copy that breaks off is an error of the disk": [["Err(_) if flaw.take().is_some() => {}", ""]],
+	"the copy ends when the upload does, whatever came of it": [
+		[
+			'            self.flaw.note("the upload has no copy".into());\n            return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));\n',
+			"            self.ended = true;\n            return Poll::Ready(Ok(()));\n",
+		],
+	],
+	"the disk may hold up an upload for ever": [
+		["                self.slow = true;\n", "                return Poll::Pending;\n"],
+	],
+	"the disk may hold up each piece": [
+		["copy.patience = copy.patience.saturating_sub(since.elapsed());", "let _ = since;"],
+	],
+	"an upload waits in memory": [
+		[
+			"        let (upload, passed, mut copied) =",
+			`        let mut all = vec![];
+			let _ = tokio::io::AsyncReadExt::read_to_end(body, &mut all).await;
+			*body = Box::new(std::io::Cursor::new(all));
+			let (upload, passed, mut copied) =`,
+		],
+	],
+	"the copy waits in memory": [["const AHEAD: usize = 8;", "const AHEAD: usize = 80_000;"]],
+	"a copy gets only what the cloud has read": [
+		["passing.copy.is_some() && passing.left > 0", "passing.left > passing.left"],
+	],
+	"a cloud that has answered gets the rest": [["        if passing.answered {\n", "        if false {\n"]],
+	"who waits for bytes for the cloud is not woken": [["            waker.wake();\n", "            drop(waker);\n"]],
+	"a refused upload is not read to its end": [
+		["const UNWANTED: u64 = 2_000_000_000;", "const UNWANTED: u64 = 100_000_000;"],
+	],
+	"nobody hears that the cloud went away": [
+		["self.bad >= IN_A_ROW && self.leave(now)", "self.bad >= IN_A_ROW && self.leave(now) && false"],
+	],
+	"each bad answer is told while it is away": [["let new = self.away.is_none();", "let new = true;"]],
+	"nobody hears that the cloud came back": [["turn.tries && self.away.is_some()", "false"]],
 };
 
 /** And the rules of a site's lookups, with tests of their own too. */
@@ -481,6 +571,16 @@ export const lookupProbes: Record<string, Edit[]> = {
 	"a fill that has joined takes over a refusal": [
 		["Outcome::Refused(_) if !mine => {}", "Outcome::Refused(_) if false => {}"],
 	],
+	"an upload does not hear the epoch": [
+		[
+			"let current = self.hear(&p, &epoch, changes, began).await?;\n            //",
+			"let current = true;\n            //",
+		],
+	],
+	"an upload is kept though the epoch has changed": [
+		["kept && current && !p.project", "(kept || current) && kept && !p.project"],
+	],
+	"a cloud that is full wakes the timer here": [["answer.from != Some(CLOUD) && all", "all"]],
 	"a fill ends with the time of its lookup": [
 		[
 			"                work.await\n",

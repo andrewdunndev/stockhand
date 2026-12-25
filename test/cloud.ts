@@ -26,7 +26,8 @@ export interface Seen {
 
 /** What the proxy does instead of handing on what the Worker says. */
 export interface Fault {
-	/** Only to requests whose path ends so, and only to those with this login. */
+	/** Only to requests with this method, whose path ends so, and with this login. */
+	method?: string;
 	path?: string;
 	login?: string;
 	/** Answers this itself, and does not ask the Worker. */
@@ -43,6 +44,12 @@ export interface Fault {
 	trickle?: number;
 	/** The bytes of a piece, else one. */
 	piece?: number;
+	/** Gives its `answer` before it has read the request's body, and then reads on or closes the connection. */
+	early?: "read" | "close";
+	/** After a part of the request's body it reads no more, or closes the connection. */
+	within?: "stall" | "close";
+	/** Milliseconds after each piece of the request's body. */
+	slow?: number;
 }
 
 /** The epoch that the proxy's own answers have if they are to look like the Worker's. */
@@ -54,19 +61,31 @@ export async function startCloud() {
 	let faults: Fault[] = [];
 
 	const proxy = createServer(async (incoming, outgoing) => {
-		const chunks: Buffer[] = [];
-		try {
-			for await (const chunk of incoming) chunks.push(chunk);
-		} catch {
-			return; // The site has broken it off.
-		}
-		const sent = Buffer.concat(chunks);
 		const { method = "", url: path = "", headers } = incoming;
 		const now =
 			faults.find((fault) => {
 				const { path: end = "", login = headers.authorization } = fault;
-				return path.endsWith(end) && login === headers.authorization;
+				return (fault.method ?? method) === method && path.endsWith(end) && login === headers.authorization;
 			}) ?? {};
+		if (now.early) {
+			seen.push({ method, path, headers, bytes: 0 });
+			outgoing.writeHead(now.answer?.status ?? 0, now.answer?.headers).end(now.answer?.body);
+			if (now.early === "close") setTimeout(() => incoming.socket.destroy(), 100);
+			else incoming.on("error", () => {}).resume();
+			return;
+		}
+		const chunks: Buffer[] = [];
+		try {
+			for await (const chunk of incoming) {
+				chunks.push(chunk);
+				if (now.within === "close") return void incoming.socket.destroy();
+				if (now.within === "stall") return void (await new Promise((resolve) => incoming.socket.on("close", resolve)));
+				if (now.slow) await new Promise((resolve) => setTimeout(resolve, now.slow));
+			}
+		} catch {
+			return; // The site has broken it off.
+		}
+		const sent = Buffer.concat(chunks);
 		seen.push({ method, path, headers, bytes: sent.length });
 		if (now.stall === "head") return;
 		if (now.close === "head") return void outgoing.destroy();
@@ -137,26 +156,6 @@ export async function startCloud() {
 	};
 }
 
-/** One request of a site to its cloud, for `POST /test/cloud`. With a body it is an upload. */
-export interface Question {
-	kind: "ac" | "cas";
-	hash: string;
-	/** Whose day it counts in. */
-	who: string;
-	login: string;
-	body?: string;
-}
-export interface Heard {
-	/** What the cloud's answer means, by its name in core/upstream.rs. Or `bad`, or `away` or `paused` if nothing was sent. */
-	said: string;
-	status?: number;
-	/** The text of a refusal, or why the answer is bad. */
-	words?: string;
-	outcome?: string;
-	/** Of a 200. It begins with `broken: ` if it did not come to its end. */
-	body?: string;
-}
-
 /** The program under test as a site in front of `url`, with this in its door file. */
 export async function startSite(url: string, door?: string) {
 	const env: Record<string, string> = { CLOUD_URL: url };
@@ -164,12 +163,7 @@ export async function startSite(url: string, door?: string) {
 		env.DOOR_FILE = join(temporary(), "door");
 		writeFileSync(env.DOOR_FILE, door);
 	}
-	const site = await start(undefined, env);
-	const pass = async (question: Question): Promise<Heard> => {
-		const response = await fetch(`${site.base()}/test/cloud`, { method: "POST", body: JSON.stringify(question) });
-		return (await response.json()) as Heard;
-	};
-	return { ...site, pass };
+	return start(undefined, env);
 }
 
 // --- A server whose certificate nobody else has signed.
