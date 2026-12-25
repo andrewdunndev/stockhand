@@ -1,4 +1,5 @@
 // Runs test/worker.ts for the suite, on PORT, with its stores in STATE and GitLab's keys at KEYS_URL.
+// With arguments it runs wrangler with those instead.
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,9 +46,10 @@ export const dev = (port: string, args: string[]) => {
 
 if (import.meta.main) {
 	const { PORT = "8787", STATE = "", KEYS_URL } = process.env;
-	const args = dev(PORT, configure(STATE, join(import.meta.dirname, "worker.ts"), { KEYS_URL }));
+	const given = process.argv.slice(2);
+	const args = given.length ? given : dev(PORT, configure(STATE, join(import.meta.dirname, "worker.ts"), { KEYS_URL }));
 	const child = spawn(WRANGLER, args, {
-		cwd: STATE,
+		cwd: STATE || undefined,
 		env: { ...process.env, ...QUIET },
 		stdio: ["ignore", "inherit", "inherit"],
 	});

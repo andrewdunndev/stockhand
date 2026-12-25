@@ -7,6 +7,7 @@ import { freePort, launch, type Program, temporary, until } from "./server.ts";
 import { configure, dev, QUIET, WRANGLER } from "./start.ts";
 
 const PATH = `cas/${"a".repeat(64)}`;
+const START = join(import.meta.dirname, "start.ts");
 const SHIPPED = join(import.meta.dirname, "../src/index.ts");
 const ANN = { readers: [{ name: "ann", sha256: createHash("sha256").update("ann's token").digest("hex") }] };
 const headers = { Authorization: `Basic ${btoa("login:ann's token")}` };
@@ -31,7 +32,7 @@ async function run(vars: object, databases: string[], buckets = databases): Prom
 		expect(status, stderr).toBe(0);
 	}
 	const port = await freePort();
-	program = await launch([WRANGLER, ...dev(`${port}`, args)], port, QUIET);
+	program = await launch(["node", START, ...dev(`${port}`, args)], port, {});
 	return program;
 }
 const timer = async ({ base }: Program) => expect((await fetch(`${base}/cdn-cgi/local/scheduled`)).status).toBe(200);
