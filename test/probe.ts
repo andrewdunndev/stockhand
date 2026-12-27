@@ -87,7 +87,7 @@ async function vitest(
 	const failed = (JSON.parse(readFileSync(report, "utf8")) as Report).testResults
 		.flatMap((file) => file.assertionResults)
 		.filter((one) => one.status === "failed")
-		.map((one) => one.title);
+		.map((one) => `${one.title}: ${one.failureMessages[0]?.split("\n")[0]}`);
 	// Red without a case is a program that did not start, which says nothing about the rule.
 	if (!code !== !failed.length)
 		throw new Error(`exit ${code}, but ${failed.length} cases failed:\n${output.slice(-3000)}`);
@@ -95,7 +95,7 @@ async function vitest(
 	return failed;
 }
 interface Report {
-	testResults: { assertionResults: { status: string; title: string }[] }[];
+	testResults: { assertionResults: { status: string; title: string; failureMessages: string[] }[] }[];
 }
 // Not the comparison with Rust, which would notice every change of SQL, nor the shipped programs' own tests, which are
 // about their settings, nor those of a site, which has probes of its own.
@@ -221,10 +221,10 @@ const core: Job[] = RUST
 const wrong: string[] = [];
 const some = process.argv[4] ?? "";
 const kinds: Record<string, Job[]> = RUST ? { core, ...sites } : { core };
-const next = (ONLY ? kinds[ONLY] : Object.values(kinds).flat())
-	.filter(([name, , green]) => green || name.includes(some))
-	.values();
-async function work(_: unknown, worker: number) {
+const jobs = (ONLY ? kinds[ONLY] : Object.values(kinds).flat()).filter(
+	([name, , green]) => green || name.includes(some),
+);
+async function work(next: Iterable<Job>, worker: number) {
 	for (const [name, run, green = false] of next) {
 		const began = Date.now();
 		const failed = await run(worker).catch((error: Error) => error);
@@ -234,7 +234,13 @@ async function work(_: unknown, worker: number) {
 		console.log(`${good ? "" : "WRONG: "}${name}: ${found} (${Math.round((Date.now() - began) / 1000)} s)`);
 	}
 }
-await Promise.all(Array.from({ length: TOGETHER }, work));
+// Alone, since some cases measure time and compilers beside them take it.
+await work(
+	jobs.filter(([, , green]) => green),
+	0,
+);
+const next = jobs.filter(([, , green]) => !green).values();
+await Promise.all(Array.from({ length: TOGETHER }, (_, worker) => work(next, worker)));
 if (wrong.length) {
 	console.error(`not as it must be: ${wrong.join(", ")}`);
 	process.exit(1);

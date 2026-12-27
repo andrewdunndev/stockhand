@@ -293,7 +293,7 @@ async function build(login: string, args: string[] = [], plan: Plan = {}, during
 	);
 	const passed = cloud?.seen.slice() ?? [];
 	const hits = spawns.filter((one) => one.runner === "remote cache hit").length;
-	const warnings = [...output.matchAll(/^WARNING: .*(?:\n+[a-z].*)*/gm)]
+	const warnings = [...output.matchAll(/^WARNING: .*(?:\n+(?:[a-z]|\d{3} [A-Z]|Call not ).*)*/gm)]
 		.map(([text]) => text.replace(/:?\n+/g, ": "))
 		.filter((text) => !text.includes("transmitted in plaintext"));
 	const statuses = Object.entries(
@@ -627,7 +627,7 @@ async function spent(when: "before" | "middle", breaker: boolean): Promise<strin
 const BLOCKED: Fault = { answer: { status: 403, body: "blocked" } };
 const DEAD: Fault = { stall: "head" };
 /** What the site says of a cloud that gives no answer, to uploads. Lookups are misses and need no words. */
-const NO_CLOUD = /^WARNING: Remote Cache: 507 [\w ]+: the cloud (gave no usable answer: |does not answer, )/;
+const NO_CLOUD = /^507 [\w ]+: the cloud (gave no usable answer: |does not answer, )/;
 
 function fault(...faults: Fault[]) {
 	cloud?.fail(...faults);
@@ -655,8 +655,18 @@ function refused(one: Build, reason: (text: string) => boolean) {
 	const uploads = one.seen.filter(({ method }) => method === "PUT");
 	const statuses = new Set(uploads.map(({ status }) => status));
 	want(statuses.has(507) && statuses.isSubsetOf(new Set([200, 507])), `uploads got ${[...statuses]}`);
-	const [first, ...more] = reasons(one);
-	want(first && [first, ...more].every(reason), "each warning gives the reason");
+	// A list of failed transfers has a reason for each of them.
+	const given = one.warnings
+		.filter((text) => text !== CUT_OFF)
+		.flatMap((text) =>
+			text
+				.replace(/^WARNING: Remote Cache: ((\d+|Multiple) errors during bulk transfer:)?/, "")
+				.split(/com\.google\.[\w.]+Exception:|: (?=\d{3} [A-Z])/)
+				.map((part) => part.replace(/^[: ]+|[: ]+$/g, ""))
+				.filter((part) => part && !CUT_OFF.endsWith(part)),
+		);
+	const others = given.filter((text) => !reason(text));
+	want(given.length > 0 && !others.length, `each warning gives the reason, and not: ${others.join(" | ")}`);
 }
 
 const siteRows: typeof rows = [

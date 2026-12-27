@@ -483,9 +483,7 @@ export const siteProbes: Record<string, Edit[]> = {
 	],
 	"a cloud that has answered gets the rest": [["        if passing.answered {\n", "        if false {\n"]],
 	"who waits for bytes for the cloud is not woken": [["            waker.wake();\n", "            drop(waker);\n"]],
-	"a refused upload is not read to its end": [
-		["const UNWANTED: u64 = 2_000_000_000;", "const UNWANTED: u64 = 100_000_000;"],
-	],
+	"a refused upload is not read to its end": [["const UNWANTED: u64 = 2_000_000_000;", "const UNWANTED: u64 = 0;"]],
 	"nobody hears that the cloud went away": [
 		["self.bad >= IN_A_ROW && self.leave(now)", "self.bad >= IN_A_ROW && self.leave(now) && false"],
 	],

@@ -82,7 +82,14 @@ async function tell(ask: Ask, env: Env): Promise<Told> {
 	if (ask.mark !== undefined) {
 		for (const write of [console.log, console.error]) write(JSON.stringify({ mark: ask.mark }));
 	}
-	const objects = (await bucket.list()).objects.map(({ key }) => key);
+	const objects: string[] = [];
+	// R2 gives at most 1,000 at a time.
+	for (let cursor: string | undefined, more = true; more; ) {
+		const page = await bucket.list({ cursor });
+		objects.push(...page.objects.map(({ key }) => key));
+		more = page.truncated;
+		cursor = page.truncated ? page.cursor : undefined;
+	}
 	return { rows: (done.at(-1)?.results ?? []) as Told["rows"], objects, now: Date.now() / 1000 };
 }
 
