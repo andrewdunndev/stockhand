@@ -1,0 +1,120 @@
+# promtool test rules examples/alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: "a healthy site, with one short restart and one short pause of the cloud"
+    input_series:
+      - series: 'up{job="stockhand", instance="a"}'
+        values: "1x60 0x2 1x240"
+      - series: 'stockhand_project_failed{job="stockhand", instance="a", project="one"}'
+        values: "0x60 stale _x2 0x240"
+      - series: 'stockhand_last_run_timestamp_seconds{job="stockhand", instance="a", project="one"}'
+        values: "0x60 3600x60 7200x60 10800x120"
+      - series: 'stockhand_cloud_away{job="stockhand", instance="a"}'
+        values: "0x100 1x5 0x200"
+      - series: 'stockhand_answers_total{job="stockhand", instance="a", project="one", kind="cas", method="GET", status="200"}'
+        values: "0+9x300"
+      - series: 'stockhand_answers_total{job="stockhand", instance="a", project="one", kind="cas", method="PUT", status="507"}'
+        values: "3x300"
+      - series: 'stockhand_bytes{job="stockhand", instance="a", project="one", store="blobs"}'
+        values: "900x300"
+      - series: 'stockhand_bytes{job="stockhand", instance="a", project="one", store="db"}'
+        values: "5000x300"
+      - series: 'stockhand_max_bytes{job="stockhand", instance="a", project="one"}'
+        values: "1000x300"
+    promql_expr_test:
+      - expr: count_over_time(ALERTS{alertstate="firing"}[5h])
+        eval_time: 5h
+
+  - name: "the program is not scraped at all"
+    input_series:
+      - series: 'up{job="other"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: StockhandMetricsAbsent
+      - eval_time: 10m
+        alertname: StockhandMetricsAbsent
+        exp_alerts:
+          - exp_labels: {}
+
+  - name: "one of two programs stays down"
+    input_series:
+      - series: 'up{job="stockhand", instance="a"}'
+        values: "1x10 0x30"
+      - series: 'up{job="stockhand", instance="b"}'
+        values: "1x40"
+      - series: 'stockhand_project_failed{job="stockhand", instance="b", project="one"}'
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: StockhandMetricsAbsent
+      - eval_time: 30m
+        alertname: StockhandMetricsAbsent
+        exp_alerts:
+          - exp_labels: { job: stockhand, instance: a }
+
+  - name: "a project fails, and the others run"
+    input_series:
+      - series: 'stockhand_project_failed{job="stockhand", project="one"}'
+        values: "0x30"
+      - series: 'stockhand_project_failed{job="stockhand", project="two"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: StockhandProjectFailed
+      - eval_time: 10m
+        alertname: StockhandProjectFailed
+        exp_alerts:
+          - exp_labels: { job: stockhand, project: two }
+
+  - name: "the hourly run stops"
+    input_series:
+      - series: 'stockhand_last_run_timestamp_seconds{job="stockhand", project="one"}'
+        values: "0x240"
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: StockhandCleanupLate
+      - eval_time: 3h11m
+        alertname: StockhandCleanupLate
+        exp_alerts:
+          - exp_labels: { job: stockhand, project: one }
+
+  - name: "the cloud stays away"
+    input_series:
+      - series: 'stockhand_cloud_away{job="stockhand"}'
+        values: "0x9 1x30"
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: StockhandCloudAway
+      - eval_time: 25m
+        alertname: StockhandCloudAway
+        exp_alerts:
+          - exp_labels: { job: stockhand }
+
+  - name: "requests fail"
+    input_series:
+      - series: 'stockhand_answers_total{job="stockhand", project="one", kind="ac", method="GET", status="503"}'
+        values: "0+1x40"
+      - series: 'stockhand_answers_total{job="stockhand", project="two", kind="ac", method="GET", status="404"}'
+        values: "0+1x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: StockhandServerErrors
+        exp_alerts:
+          - exp_labels: { job: stockhand, project: one }
+
+  - name: "the storage stays full"
+    input_series:
+      - series: 'stockhand_bytes{job="stockhand", project="one", store="blobs"}'
+        values: "960x180"
+      - series: 'stockhand_max_bytes{job="stockhand", project="one"}'
+        values: "1000x180"
+    alert_rule_test:
+      - eval_time: 119m
+        alertname: StockhandStorageNearlyFull
+      - eval_time: 2h
+        alertname: StockhandStorageNearlyFull
+        exp_alerts:
+          - exp_labels: { job: stockhand, project: one }

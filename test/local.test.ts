@@ -476,7 +476,7 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 
 		it("gives metrics at an address of their own, and no project's name for a stranger's request", async () => {
 			const address = `127.0.0.1:${await freePort()}`;
-			const { base } = await run({ metrics: address });
+			const { base } = await run({ metrics: address, projects: { one: ONE, two: { ...ONE, max_byte: 1 } } });
 			for (let i = 0; i < 2; i++) await fetch(`${base}/one/${PATH}`, ann);
 			await fetch(`${base}/one/${PATH}`);
 			await fetch(`${base}/secret/${PATH}`, { method: "DELETE" });
@@ -492,11 +492,14 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 					'stockhand_bytes{project="one",store="blobs"} 0',
 					expect.stringMatching(/^stockhand_bytes\{project="one",store="db"\} [1-9]\d+$/),
 					'stockhand_max_bytes{project="one"} 30000000000',
+					'stockhand_project_failed{project="one"} 0',
+					'stockhand_project_failed{project="two"} 1',
 				]),
 			);
 			const last = lines.find((line) => line.startsWith("stockhand_last_run_timestamp_seconds{"));
 			expect(Math.abs(Number(last?.split(" ")[1]) - now())).toBeLessThan(30);
 			expect(lines.filter((line) => line.includes("cloud"))).toEqual([]);
+			expect(lines.filter((line) => line.includes('project="two"'))).toHaveLength(1);
 			expect((await fetch(`http://${address}/one/${PATH}`, ann)).status).toBe(404);
 		});
 	});

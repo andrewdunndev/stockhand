@@ -39,12 +39,14 @@ impl Metrics {
             .or_default() += 1;
     }
 
-    /// All of them, and what the projects hold now, as Prometheus reads it. A project that fails is left out:
-    /// `/healthz` says why.
+    /// All of them, and what the projects hold now, as Prometheus reads it. A project that fails has only
+    /// `failed`: the log says why.
     pub async fn text(&self, site: &Site<Shared, Files>, cloud: Option<&Front>) -> String {
         let (mut runs, mut bytes, mut most) = (String::new(), String::new(), String::new());
+        let mut failed: BTreeMap<&str, u8> = site.projects.keys().map(|name| (name.as_str(), 1)).collect();
         for (name, figures) in figures(site).await {
             let Ok(figures) = figures else { continue };
+            failed.insert(name, 0);
             let run = World::default().now() / 1000 - figures.age;
             // Writing to a String cannot fail.
             let _ = writeln!(runs, "stockhand_last_run_timestamp_seconds{{project=\"{name}\"}} {run}");
@@ -53,11 +55,15 @@ impl Metrics {
             }
             let _ = writeln!(most, "stockhand_max_bytes{{project=\"{name}\"}} {}", figures.max_bytes);
         }
+        let failed = failed
+            .iter()
+            .map(|(name, failed)| format!("stockhand_project_failed{{project=\"{name}\"}} {failed}\n"));
         let mut answers = String::new();
         for (labels, count) in self.0.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             let _ = writeln!(answers, "stockhand_answers_total{{{labels}}} {count}");
         }
         let mut all = vec![
+            ("project_failed gauge", failed.collect()),
             ("last_run_timestamp_seconds gauge", runs),
             ("bytes gauge", bytes),
             ("max_bytes gauge", most),
