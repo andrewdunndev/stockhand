@@ -19,46 +19,46 @@ stages:
   - release
 
 include:
-  - component: gitlab.com/dunn.dev/pipeline/reference-check@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/reference-check@7.0.0
     inputs:
       reference_ref: main
       fail_on_violation: true
-  - component: gitlab.com/dunn.dev/pipeline/osv-verdict@6.4.0
-  - component: gitlab.com/dunn.dev/pipeline/pin-audit@6.4.0
-  - component: gitlab.com/dunn.dev/pipeline/automerge-gate@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/osv-verdict@7.0.0
+  - component: gitlab.com/dunn.dev/pipeline/pin-audit@7.0.0
+  - component: gitlab.com/dunn.dev/pipeline/automerge-gate@7.0.0
     inputs:
       stage: automerge-gate
       required-checks: "osv"
-  - component: gitlab.com/dunn.dev/pipeline/rust-lint@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/rust-lint@7.0.0
     inputs:
       job_name: rust-lint
       clippy_args: "--workspace --all-targets --all-features -- -D warnings"
-  - component: gitlab.com/dunn.dev/pipeline/rust-release-binary@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/rust-release-binary@7.0.0
     inputs:
       binary_name: stockhand
       package_name: stockhand
-  - component: gitlab.com/dunn.dev/pipeline/rust-sbom@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/rust-sbom@7.0.0
     inputs:
       package_name: stockhand
-  - component: gitlab.com/dunn.dev/pipeline/slsa-attest@6.4.0
-  - component: gitlab.com/dunn.dev/pipeline/container-image@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/slsa-attest@7.0.0
+  - component: gitlab.com/dunn.dev/pipeline/container-image@7.0.0
     inputs:
       stage: package
       from_artifacts: true
       tag_pipeline: true
       publish_at_root: true
       promote_later: true
-  - component: gitlab.com/dunn.dev/pipeline/container-sbom@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/container-sbom@7.0.0
     inputs:
       container_image: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}"
       package_name: stockhand
-  - component: gitlab.com/dunn.dev/pipeline/container-promote@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/container-promote@7.0.0
     inputs:
       stage: release
-  - component: gitlab.com/dunn.dev/pipeline/release-create@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/release-create@7.0.0
     inputs:
       package_name: stockhand
-  - component: gitlab.com/dunn.dev/pipeline/github-release@6.4.0
+  - component: gitlab.com/dunn.dev/pipeline/github-release@7.0.0
     inputs:
       github_repo: andrewdunndev/stockhand
 
