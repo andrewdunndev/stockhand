@@ -669,6 +669,9 @@ export const scripted = new Set([
 
 /** Each breaks one rule of breaker/stockhand-breaker. test/breaker.ts must notice every one. */
 export const breakerProbes: Record<string, Edit[]> = {
+	"a name that it does not know passes": [
+		['|| die "$config: $name is no setting', '|| true "$config: $name is no setting'],
+	],
 	"the bound for 5 minutes is not looked at": [["recent > MAX_5_MINUTES || ", ""]],
 	"the bound for the month is not looked at": [[" || month > MAX_MONTH", ""]],
 	"the month is asked for in one piece": [
