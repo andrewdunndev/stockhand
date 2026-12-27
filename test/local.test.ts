@@ -172,6 +172,67 @@ describe.skipIf(!LOCAL)("the program for one site", () => {
 			expect((await fetch(`${first.base}/healthz`)).status).toBe(200);
 		});
 
+		it("checks a file without starting, and names every mistake in it", () => {
+			write({});
+			expect(command("check", file)).toEqual({ status: 0, text: `${file}: no mistakes\n` });
+			expect(existsSync(data)).toBe(false);
+
+			const [rule] = ONE.ci_rules;
+			const bob = { member: "bob", runners: [1] };
+			const door_file = join(folder, "no-door");
+			write({
+				...{ host: undefined, listen: "8080", metrics: 1, lisen: "", datta: "" },
+				upstream: { door_file, url: "" },
+				projects: {
+					One: ONE,
+					two: {
+						max_byte: 1,
+						max_puts: "1",
+						readers: [{ name: "ci" }, { nam: "ann" }],
+						farm: [bob, bob],
+						removed: [""],
+					},
+					three: {
+						ci_rules: [
+							{ ...rule, issuer: "", claims: {}, access: "read" },
+							{ ...rule, access: "all" },
+						],
+					},
+					four: { ci_rules: {} },
+				},
+			});
+			const { status, text } = command("check", file);
+			expect(status).toBe(2);
+			const mistakes = [
+				"the settings have only the keys host, listen, metrics, data, upstream, projects, not lisen",
+				"the settings have only the keys host, listen, metrics, data, upstream, projects, not datta",
+				'projects: "One" cannot be a project',
+				"metrics must be a text",
+				"listen must be an IP address and a port",
+				"upstream has only the key door_file, not url",
+				"upstream needs host",
+				`the door value in ${door_file} cannot be read`,
+				"project One: ci_rules need host",
+				"project two: it has only the keys",
+				"project two: max_puts must be a whole number",
+				"project two: readers: ci is taken",
+				"project two: a reader has only the keys name, sha256, max_requests_day, not nam",
+				"project two: readers: each needs a name",
+				"project two: farm: bob is there twice",
+				"project two: farm: runner 1 is there twice",
+				'project two: removed: "" cannot be a member',
+				"project three: ci_rules: issuer must be https://gitlab.com",
+				"project three: ci_rules: a read rule needs the claim project_id",
+				"project three: ci_rules: access must be read or write",
+				"project three: ci_rules need host",
+				"project four: ci_rules must be a list",
+				"project four: ci_rules need host",
+			];
+			for (const mistake of mistakes) expect(text).toContain(`${file}: ${mistake}`);
+			expect(text.trimEnd().split("\n")).toHaveLength(mistakes.length);
+			expect(existsSync(data)).toBe(false);
+		});
+
 		it("logs every mistake in the projects' settings before anybody asks for them", async () => {
 			const rule = { ...ONE.ci_rules[0], issuer: "https://gitlab.example.com" };
 			const projects = { one: ONE, two: { max_byte: 1 }, three: { ci_rules: {} }, four: { ci_rules: [rule] } };

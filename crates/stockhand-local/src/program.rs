@@ -31,7 +31,7 @@ use crate::server::{self, Answer, respond};
 use crate::settings::{Settings, Upstream};
 use crate::timer;
 
-const HELP: &str = "use stockhand serve <file>, stockhand health <file> or stockhand --version";
+const HELP: &str = "use stockhand serve <file>, stockhand check <file>, stockhand health <file> or stockhand --version";
 /// The largest number that every reader of JSON takes exactly.
 const NO_LIMIT: i64 = 9_007_199_254_740_991;
 /// The limits by month and day guard a bill, which this program has not.
@@ -53,6 +53,10 @@ pub fn main(world: World) -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         ["serve", file] => Settings::read(file).and_then(|settings| serve(settings, world)),
+        ["check", file] => Settings::check(file).map(|()| {
+            let _ = writeln!(stdout(), "{file}: no mistakes");
+            ExitCode::SUCCESS
+        }),
         ["health", file] => Settings::read(file).map(|settings| health(settings.listen)),
         _ => Err(Error(HELP.into())),
     };

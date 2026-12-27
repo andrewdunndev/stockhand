@@ -16,6 +16,7 @@ const GITLAB: &str = "https://gitlab.com";
 const KEYS_URL: &str = "https://gitlab.com/oauth/discovery/keys";
 /// Without all of these, a tag, a merge request, a fork or a pipeline started by hand could write.
 const WRITE_NEEDS: [&str; 5] = ["project_id", "ref_path", "ref_type", "ref_protected", "pipeline_source"];
+const NO_LIST: &str = "ci_rules must be a list";
 const KEYS_MAX_AGE: i64 = 3_600_000;
 const KEYS_PAUSE: i64 = 10_000;
 /// Milliseconds that `Outside::fetch` may take.
@@ -100,9 +101,9 @@ impl<O: Outside> Gitlab<O> {
 
     /// The rules, or None if a mistake refuses every job. The mistake is logged.
     pub(crate) fn usable<'a>(&self, rules: &'a Json, audience: Option<&str>) -> Result<Option<&'a [Json]>> {
-        let rules = rules.as_array().ok_or(Error("ci_rules must be a list".into()))?;
+        let rules = rules.as_array().ok_or(Error(NO_LIST.into()))?;
         let wrong = match audience {
-            Some(_) => rules.iter().find_map(mistake),
+            Some(_) => rules.iter().flat_map(mistakes).next(),
             None => Some("set HOST to the cache's host name".into()),
         };
         if let Some(wrong) = wrong {
@@ -276,42 +277,52 @@ impl<O: Outside> Gitlab<O> {
 }
 
 /// What is wrong with a rule. A mistake must never make a rule wider.
-fn mistake(rule: &Json) -> Option<String> {
+fn mistakes(rule: &Json) -> Vec<String> {
     let Some(entries) = rule.as_object() else {
-        return Some("ci_rules: a rule must be a JSON object".into());
+        return vec!["ci_rules: a rule must be a JSON object".into()];
     };
-    let unknown = entries
-        .keys()
-        .find(|key| !["issuer", "claims", "access"].contains(&key.as_str()));
-    if let Some(unknown) = unknown {
-        return Some(format!(
+    let mut wrong = vec![];
+    let known = |key: &str| ["issuer", "claims", "access"].contains(&key);
+    for unknown in entries.keys().filter(|key| !known(key)) {
+        wrong.push(format!(
             "ci_rules: a rule has only issuer, claims and access, not {unknown}"
         ));
     }
     let text = |key: &str| entries.get(key).and_then(Json::as_str).unwrap_or_default();
     if text("issuer") != GITLAB {
-        return Some(format!("ci_rules: issuer must be {GITLAB}"));
+        wrong.push(format!("ci_rules: issuer must be {GITLAB}"));
     }
     let access = text("access");
     // Anyone on gitlab.com can get a token for our audience, so every rule must name its project.
     let needs = match access {
         "read" => &["project_id"],
         "write" => &WRITE_NEEDS[..],
-        _ => return Some("ci_rules: access must be read or write".into()),
+        _ => {
+            wrong.push("ci_rules: access must be read or write".into());
+            &[]
+        }
     };
     let none = Map::new();
     let claims = entries.get("claims").and_then(Json::as_object).unwrap_or(&none);
-    if let Some(missing) = needs.iter().find(|name| !claims.contains_key(**name)) {
-        return Some(format!("ci_rules: a {access} rule needs the claim {missing}"));
+    for missing in needs.iter().filter(|name| !claims.contains_key(**name)) {
+        wrong.push(format!("ci_rules: a {access} rule needs the claim {missing}"));
     }
     if !claims.values().all(Json::is_string) {
-        return Some("ci_rules: each claim must be a string".into());
+        wrong.push("ci_rules: each claim must be a string".into());
     }
-    let is = |name: &str, value: &str| claims.get(name).and_then(Json::as_str) == Some(value);
-    if access == "write" && !(is("ref_type", "branch") && is("ref_protected", "true")) {
-        return Some(r#"ci_rules: a write rule needs ref_type "branch" and ref_protected "true""#.into());
+    let other = |name: &str, value: &str| claims.get(name).is_some_and(|claim| claim.as_str() != Some(value));
+    if access == "write" && (other("ref_type", "branch") || other("ref_protected", "true")) {
+        wrong.push(r#"ci_rules: a write rule needs ref_type "branch" and ref_protected "true""#.into());
     }
-    None
+    wrong
+}
+
+/// Every mistake in `ci_rules`.
+pub(crate) fn mistakes_in(rules: &Json) -> Vec<String> {
+    match rules.as_array() {
+        Some(rules) => rules.iter().flat_map(mistakes).collect(),
+        None => vec![NO_LIST.into()],
+    }
 }
 
 /// A part of a token that is a JSON object.

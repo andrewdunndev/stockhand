@@ -304,8 +304,8 @@ export const rustEdits: Record<string, Edit[]> = {
 	"GitLab's own runners count as a member's": [
 		['claims.get("runner_environment").and_then(Json::as_str) == Some("self-hosted")', "true"],
 	],
-	"an unknown key in a farm member passes": [[/known_keys\(\s*"a farm member",.*?\)\?;/s, ""]],
-	"an unknown key in a reader passes": [[/known_keys\("a reader",.*\?;/, ""]],
+	"an unknown key in a farm member passes": [['known_keys("a farm member", one, &known, wrong)', "one.is_object()"]],
+	"an unknown key in a reader passes": [[/known_keys\(\s*"a reader",.*?wrong,?\s*\)/s, "reader.is_object()"]],
 	"a name may be in farm and in removed": [["removed.iter().any(|name| name == member)", "false"]],
 	"the executable bit is not compared": [['if number(value, 4)? != 0 { "executable" } else { "file" }', '"file"']],
 	"the size is not compared": [["{hash}, {size} bytes", "{hash}"]],

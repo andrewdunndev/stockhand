@@ -31,22 +31,28 @@ const LISTS: [&str; 4] = ["readers", "ci_rules", "farm", "removed"];
 /// Whose requests the database counts under names of its own.
 const TAKEN: [&str; 2] = ["*", "ci"];
 
-type Checked<T> = Result<T, String>;
-
-/// The settings, or what is wrong with them.
-pub fn read(config: &Json) -> Checked<Config> {
-    known_keys("it", config, &[LIMITS, LISTS].concat())?;
-    whole_numbers("", config, &LIMITS)?;
+/// The settings, or everything that is wrong with them.
+pub fn read(config: &Json) -> Result<Config, Vec<String>> {
+    let mut wrong = vec![];
+    if !known_keys("it", config, &[LIMITS, LISTS].concat(), &mut wrong) {
+        return Err(wrong);
+    }
+    whole_numbers("", config, &LIMITS, &mut wrong);
     for key in ["readers", "farm", "removed"] {
         if get(config, key).is_some_and(|value| !value.is_array()) {
-            return Err(format!("{key} must be a list"));
+            wrong.push(format!("{key} must be a list"));
         }
     }
-    let readers = list(config, "readers").iter().map(reader).collect::<Checked<_>>()?;
+    let mut readers = vec![];
+    for one in list(config, "readers") {
+        readers.extend(reader(one, &mut wrong));
+    }
     let removed = list(config, "removed");
-    let members = farm(list(config, "farm"), removed)?;
-    if let Some(wrong) = removed.iter().find(|name| !is_member(Some(name))) {
-        return Err(bad_name("removed", Some(wrong)));
+    let members = farm(list(config, "farm"), removed, &mut wrong);
+    let bad = removed.iter().filter(|name| !is_member(Some(name)));
+    wrong.extend(bad.map(|name| bad_name("removed", Some(name))));
+    if !wrong.is_empty() {
+        return Err(wrong);
     }
     Ok(Config {
         max_bytes: number(config, "max_bytes"),
@@ -60,52 +66,52 @@ pub fn read(config: &Json) -> Checked<Config> {
     })
 }
 
-fn reader(reader: &Json) -> Checked<Reader> {
-    known_keys("a reader", reader, &["name", "sha256", "max_requests_day"])?;
-    whole_numbers("readers: ", reader, &["max_requests_day"])?;
+fn reader(reader: &Json, wrong: &mut Vec<String>) -> Option<Reader> {
+    if !known_keys("a reader", reader, &["name", "sha256", "max_requests_day"], wrong) {
+        return None;
+    }
+    whole_numbers("readers: ", reader, &["max_requests_day"], wrong);
     let name = text(reader, "name");
     if name.is_empty() {
-        return Err("readers: each needs a name".into());
+        wrong.push("readers: each needs a name".into());
     }
     if TAKEN.contains(&name) {
-        return Err(format!("readers: {name} is taken, use another name"));
+        wrong.push(format!("readers: {name} is taken, use another name"));
     }
-    Ok(Reader {
+    Some(Reader {
         name: name.into(),
         sha256: text(reader, "sha256").into(),
         max_requests_day: number(reader, "max_requests_day"),
     })
 }
 
-fn farm(farm: &[Json], removed: &[Json]) -> Checked<Vec<Member>> {
+fn farm(farm: &[Json], removed: &[Json], wrong: &mut Vec<String>) -> Vec<Member> {
     let mut members: Vec<Member> = vec![];
     for one in farm {
-        known_keys(
-            "a farm member",
-            one,
-            &["member", "runners", "max_requests_day", "max_rows_day"],
-        )?;
-        whole_numbers("farm: ", one, &["max_requests_day", "max_rows_day"])?;
-        if !is_member(one.get("member")) {
-            return Err(bad_name("farm", one.get("member")));
+        let known = ["member", "runners", "max_requests_day", "max_rows_day"];
+        if !known_keys("a farm member", one, &known, wrong) {
+            continue;
         }
+        whole_numbers("farm: ", one, &["max_requests_day", "max_rows_day"], wrong);
         let member = text(one, "member");
-        if members.iter().any(|other| other.member == member) {
-            return Err(format!("farm: {member} is there twice, list all runners in one entry"));
-        }
-        if removed.iter().any(|name| name == member) {
-            return Err(format!("{member} is in farm and in removed, take the name out of one"));
+        if !is_member(one.get("member")) {
+            wrong.push(bad_name("farm", one.get("member")));
+        } else if members.iter().any(|other| other.member == member) {
+            wrong.push(format!("farm: {member} is there twice, list all runners in one entry"));
+        } else if removed.iter().any(|name| name == member) {
+            wrong.push(format!("{member} is in farm and in removed, take the name out of one"));
         }
         let ids = one.get("runners").and_then(Json::as_array);
-        let Some(ids) = ids.and_then(|ids| ids.iter().map(whole).collect::<Option<Vec<_>>>()) else {
-            return Err(format!(
+        let ids = ids.and_then(|ids| ids.iter().map(whole).collect::<Option<Vec<_>>>());
+        if ids.is_none() {
+            wrong.push(format!(
                 "farm: runners of {member} must be a list of runner IDs, as numbers without quotes"
             ));
-        };
+        }
         let mut runners = vec![];
-        for runner in ids {
+        for runner in ids.unwrap_or_default() {
             if runners.contains(&runner) || members.iter().any(|other| other.runners.contains(&runner)) {
-                return Err(format!(
+                wrong.push(format!(
                     "farm: runner {runner} is there twice, it can belong to one member only"
                 ));
             }
@@ -118,7 +124,7 @@ fn farm(farm: &[Json], removed: &[Json]) -> Checked<Vec<Member>> {
             max_rows_day: number(one, "max_rows_day"),
         });
     }
-    Ok(members)
+    members
 }
 
 /// A member's name goes into a header, and '!' and '*' mean something in the database.
@@ -133,24 +139,34 @@ fn bad_name(key: &str, name: Option<&Json>) -> String {
     format!("{key}: {name} cannot be a member, use letters, digits, dots, dashes and underscores, and not ci")
 }
 
-fn known_keys(what: &str, value: &Json, known: &[&str]) -> Checked<()> {
-    let unknown = match value {
-        Json::Object(entries) => entries.keys().find(|key| !known.contains(&key.as_str())),
-        // Its first key, for JavaScript.
-        Json::Array(entries) if !entries.is_empty() => Some(&"0".to_string()),
-        Json::Array(_) => None,
-        _ => return Err(format!("{what} must be a JSON object")),
+/// Adds what is wrong with a value's keys. False if it is no object, so that nothing in it can be looked at.
+fn known_keys(what: &str, value: &Json, known: &[&str], wrong: &mut Vec<String>) -> bool {
+    let mut tell = |unknown: &str| {
+        wrong.push(format!("{what} has only the keys {}, not {unknown}", known.join(", ")));
     };
-    unknown.map_or(Ok(()), |unknown| {
-        Err(format!("{what} has only the keys {}, not {unknown}", known.join(", ")))
-    })
+    match value {
+        Json::Object(entries) => {
+            let unknown = entries.keys().filter(|key| !known.contains(&key.as_str()));
+            unknown.for_each(|key| tell(key));
+            true
+        }
+        // Its first key, for JavaScript.
+        Json::Array(entries) if !entries.is_empty() => {
+            tell("0");
+            false
+        }
+        Json::Array(_) => true,
+        _ => {
+            wrong.push(format!("{what} must be a JSON object"));
+            false
+        }
+    }
 }
 
-fn whole_numbers(before: &str, value: &Json, keys: &[&str]) -> Checked<()> {
-    let wrong = |key: &&&str| value.get(key).is_some_and(|number| whole(number).is_none());
-    keys.iter()
-        .find(wrong)
-        .map_or(Ok(()), |wrong| Err(format!("{before}{wrong} must be a whole number")))
+fn whole_numbers(before: &str, value: &Json, keys: &[&str], wrong: &mut Vec<String>) {
+    let bad = |key: &&&str| value.get(key).is_some_and(|number| whole(number).is_none());
+    let bad = keys.iter().filter(bad);
+    wrong.extend(bad.map(|key| format!("{before}{key} must be a whole number")));
 }
 
 /// A whole number of at most 2^53, which may be written as 3e10.
