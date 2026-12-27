@@ -29,10 +29,6 @@ include:
     inputs:
       stage: automerge-gate
       required-checks: "osv"
-  - component: gitlab.com/dunn.dev/pipeline/rust-lint@7
-    inputs:
-      job_name: rust-lint
-      clippy_args: "--workspace --all-targets --all-features -- -D warnings"
   - component: gitlab.com/dunn.dev/pipeline/rust-release-binary@7
     inputs:
       binary_name: stockhand
@@ -52,6 +48,10 @@ include:
     inputs:
       container_image: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}"
       package_name: stockhand
+  # The image's provenance. The binary's comes from slsa-attest.
+  - component: gitlab.com/dunn.dev/pipeline/image-scan@7
+    inputs:
+      token_variable: ""
   - component: gitlab.com/dunn.dev/pipeline/container-promote@7
     inputs:
       stage: release
@@ -71,6 +71,17 @@ package:
       - TARGET: x86_64-unknown-linux-musl
         ASSET_SUFFIX: linux-amd64
         BUILD_CMD: cargo-zigbuild
+
+image-scan:attest:
+  needs:
+    - job: build-image
+    - job: image-scan:rpmdb
+    - job: image-check
+
+# There is no schedule that it could run on.
+image-scan:watch:
+  rules:
+    - when: never
 
 # The signing waits for every check, and the release for the signed image.
 create-release:
@@ -104,29 +115,60 @@ tag-version:
   before_script:
     - npm ci --ignore-scripts --prefer-offline
 
-lint:
-  extends: .node
-  stage: lint
-  script:
-    - npm run lint
-    - apt-get update -qq && apt-get install -y -qq --no-install-recommends shellcheck
-    - shellcheck -x breaker/stockhand-breaker
+# Rust from the image, and the tools of mise.toml.
+.tools:
+  image: registry.gitlab.com/dunn.dev/pipeline/ci-rust:5
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo
+    npm_config_cache: $CI_PROJECT_DIR/.npm
+    WRANGLER_SEND_METRICS: "false"
+    MISE_YES: "1"
+  cache:
+    - &registry-cache
+      key:
+        files: [Cargo.lock]
+        prefix: cargo-registry
+      paths:
+        - .cargo/registry/cache
+        - .cargo/registry/index
+      policy: pull
+    - &npm-cache
+      key:
+        files:
+          - package-lock.json
+      paths:
+        - .npm/
+      policy: pull
+  before_script:
+    - command -v mise >/dev/null || (curl -fsSL --connect-timeout 20 --retry 3 https://mise.run | sh)
+    - export PATH="$HOME/.local/bin:$PATH"
+    - mise trust && mise install
+    # Not the shims, which need a HOME that the breaker's tests do not pass on.
+    - eval "$(mise env -s bash)"
+    - npm ci --ignore-scripts --prefer-offline
+    # Gets the toolchain once. The probes run side by side, and would get in each other's way.
+    - cargo --version
 
-typecheck:
-  extends: .node
-  stage: lint
-  script:
-    - npm run typecheck
-
-test:
-  extends: .node
+check:
+  extends: .tools
   stage: test
+  needs: []
   timeout: 60 minutes
   cache:
-    policy: pull-push
+    - <<: *registry-cache
+      policy: pull-push
+    - <<: *npm-cache
+      policy: pull-push
+    - key:
+        files: [Cargo.lock]
+        prefix: cargo-target-host
+      paths:
+        - target/
   variables:
     RACE_SEEDS: "100"
     RACE_STEPS: "2000"
+    # rust-test runs these.
+    MAY_SKIP: cloud local site
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       variables:
@@ -134,9 +176,15 @@ test:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_TAG
   script:
-    # The breaker's tests need curl, which the image has, and jq, which it does not.
-    - apt-get update -qq && apt-get install -y -qq --no-install-recommends jq
-    - npm test
+    - just check
+
+probes:
+  extends: .tools
+  stage: test
+  needs: []
+  timeout: 60 minutes
+  script:
+    - just probes
 
 # What the Rust jobs depend on. On main and for a tag they always run.
 .rust-rules:
@@ -153,14 +201,13 @@ test:
         - Cargo.*
         - Containerfile
         - crates/**/*
+        - justfile
         - migrations/*
+        - mise.toml
         - rust-toolchain.toml
         - rustfmt.toml
         - src/**/*
         - test/**/*
-
-rust-lint:
-  extends: .rust-rules
 
 # Static programs, made with the tools of the release job. The catalog's rust-build links glibc and keeps nothing.
 rust-build:
@@ -197,8 +244,7 @@ rust-build:
     - dist/stockhand --version
     # On this machine's own target, since a test needs no static program.
     - cargo test --locked -p stockhand-test
-    - cargo run --locked -p stockhand-test --bin race --features small -- "$RACE_SEEDS" "$RACE_STEPS"
-    - cargo run --locked -p stockhand-test --bin race --features small -- site "$RACE_SEEDS" "$RACE_STEPS"
+    - just race "$RACE_SEEDS" "$RACE_STEPS"
   artifacts:
     paths:
       - dist/
@@ -215,6 +261,8 @@ rust-test:
     TARGET: $CI_PROJECT_DIR/dist/stockhand-test
     LOCAL: $CI_PROJECT_DIR/dist/stockhand
     WITHOUT: d1-bill
+    # Its case about D1's bill, which the job check runs.
+    MAY_SKIP: limits
   script:
     - npx vitest run --project http $(ls test/*.test.ts | grep -v worker)
     - node test/kill.ts
@@ -222,45 +270,18 @@ rust-test:
 
 # Breaks one rule of the Rust program at a time: a test must notice.
 rust-probes:
-  extends: .rust-rules
+  extends: [.tools, .rust-rules]
   stage: test
   needs: []
-  image: registry.gitlab.com/dunn.dev/pipeline/ci-rust:5
   timeout: 90 minutes
   parallel:
     matrix:
       - PROBES: [core, site, lookup]
   variables:
-    CARGO_HOME: $CI_PROJECT_DIR/.cargo
-    npm_config_cache: $CI_PROJECT_DIR/.npm
-    WRANGLER_SEND_METRICS: "false"
-    MISE_YES: "1"
     RACE_SEEDS: "500"
     RACE_STEPS: "2000"
-  cache:
-    - key:
-        files: [Cargo.lock]
-        prefix: cargo-registry
-      paths:
-        - .cargo/registry/cache
-        - .cargo/registry/index
-      policy: pull
-    - key:
-        files:
-          - package-lock.json
-      paths:
-        - .npm/
-      policy: pull
-  before_script:
-    # The image has Rust, and no Node.
-    - command -v mise >/dev/null || (curl -fsSL --connect-timeout 20 --retry 3 https://mise.run | sh)
-    - export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
-    - mise install
-    - npm ci --ignore-scripts --prefer-offline
-    # Gets the toolchain once. The probes run side by side, and would get in each other's way.
-    - cargo --version
   script:
-    - node test/probe.ts rust "$PROBES"
+    - just rust-probes "$PROBES"
 
 # The image starts without a shell or a loader, and is the version it says. For a tag it is the pushed one, before it
 # is signed; else it is built here from the program of rust-build, as the release will.
@@ -299,6 +320,7 @@ real-bazel:
   timeout: 15 minutes
   parallel:
     matrix:
+      # Renovate moves each with its checksum: see renovate.json.
       - BAZEL: 9.4.0
         SHA256: f7d70d1e2a3d34957b5dfe9c6af5951d86067c3ae0da424bbd8418c01fad7685
       - BAZEL: 8.9.0

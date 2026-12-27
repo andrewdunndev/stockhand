@@ -1,2 +1,6 @@
 [tools]
 node = "26.15.1"
+just = "1.60.0"
+jq = "1.8.2"
+promtool = "3.17.0"
+shellcheck = "0.12.0"
