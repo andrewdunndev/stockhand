@@ -12,8 +12,11 @@ const SITE = process.argv[2] === "site";
 const ROUNDS = Number(process.argv[SITE ? 3 : 2] ?? 100);
 /** So many rounds must cut an upload that has begun, or the kills came at the wrong time. */
 const MUST_CUT = ROUNDS / 2;
-/** The kill comes within so many milliseconds. What goes through a site takes longer. */
-const WITHIN = SITE ? 200 : 50;
+/**
+ * The kill comes within so many milliseconds. Each round moves it to where about one in ten stores a result before the
+ * kill, however fast the machine is: most then cut something.
+ */
+let within = SITE ? 200 : 50;
 const PIECES = 8;
 const HOST = "cache.test";
 
@@ -157,7 +160,7 @@ for (let round = 1; round <= ROUNDS; round++) {
 		if (sent === "stored") stored.set(`${kind}/${name}`, sha256(body));
 		return sent;
 	};
-	const before = stored.size;
+	const [before, resultsBefore] = [stored.size, results];
 	const shared = cloud ? await share(headers) : [];
 	// Each at its own speed, so that a kill meets them at different places.
 	const uploads = [0, 1, 3, 6].map(async (wait) => {
@@ -176,10 +179,11 @@ for (let round = 1; round <= ROUNDS; round++) {
 		const response = await fetch(`${cache.base()}/one/ac/${key}`, { headers: ANN }).catch(() => undefined);
 		return !response && cloud?.seen.some(({ path }) => path.endsWith(key));
 	});
-	await pause(Math.random() * WITHIN);
+	await pause(Math.random() * within);
 	await cache.restart();
 	const cutFills = (await Promise.all(lookups)).filter(Boolean).length;
 	const cut = (await Promise.all(uploads)).filter((sent) => sent === "cut").length;
+	within *= results > resultsBefore ? 0.75 : 1.03;
 	if (cut) rounds++;
 	cuts += cut;
 	await look(round, [...stored.keys()].slice(before));
@@ -200,13 +204,15 @@ const last = await count();
 await look(ROUNDS, stored.keys());
 await Promise.all([cache.stop(), cloud?.stop()]);
 
+console.log(`the last kill came within ${Math.round(within)} ms`);
 const { length: files } = [...stored.keys()].filter((path) => path.startsWith("cas/"));
 console.log(`${ROUNDS} kills: ${rounds} cut uploads, ${cuts} in all; ${files} files and ${results} results got a 200`);
 console.log(`before the sweep ${JSON.stringify(left)}, after it ${JSON.stringify(last)}`);
 if (last.found !== last.keys || last.objects !== last.keys || last.bytes !== last.size) {
 	throw new Error("the sweep left strays, or a wrong count");
 }
-if (rounds < MUST_CUT || !results) throw new Error(`too few: at least ${MUST_CUT} rounds must cut an upload`);
+if (rounds < MUST_CUT) throw new Error(`too few: at least ${MUST_CUT} rounds must cut an upload`);
+if (!results) throw new Error("too few: a result must be stored before a kill");
 if (cloud) {
 	console.log(
 		`${fillRounds} kills cut lookups at the cloud, ${fills} in all; the site then had ${held} of their results`,
