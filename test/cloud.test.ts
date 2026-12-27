@@ -467,7 +467,7 @@ describe.skipIf(!process.env.TARGET)("a site and its cloud", () => {
 			await new Promise<void>((taken, failed) => {
 				client.on("error", failed);
 				client.on("close", () => failed(new Error("the site closed the connection")));
-				client.write(Buffer.alloc(size), () => taken());
+				client.write(Buffer.alloc(size), (error) => (error ? failed(error) : taken()));
 			});
 			await until("the answer has come", async () => answer.includes("the cloud takes no file this large"), 10);
 			expect(answer).toMatch(/^HTTP\/1\.1 413 /);
