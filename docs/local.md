@@ -130,7 +130,7 @@ To set one up, first [install the Worker](../README.md#install). Then follow the
    from a pipe, so `cat` reads it:
 
    ```sh
-   sudo sh -c 'cat | podman secret create stockhand-door -'
+   sudo sh -c 'cat | podman secret create --replace stockhand-door -'
    ```
 
    Then add this line under `[Container]` in `stockhand.container`:
@@ -152,6 +152,7 @@ To set one up, first [install the Worker](../README.md#install). Then follow the
 
    You want three times 404 `not stored`, and no line from the log. A 401 means that the cloud does not know your token.
    A line `the cloud is away` ends with the reason: `it answered 403` is mostly a wrong door value.
+   To correct it, repeat the command of step 4 and run `sudo systemctl restart stockhand`.
 
 What else to know:
 
