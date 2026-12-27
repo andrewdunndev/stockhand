@@ -1,12 +1,25 @@
 // Runs real Bazel against the program that TARGET names, by default the Worker under `wrangler dev`:
 // node test/bazel/run.ts <bazel>...
+// With `site` before them that program is a site in front of the Worker, and the rows are others.
 // Every row first proves that what it is about really happened.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, chownSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	chownSync,
+	cpSync,
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import type { Config } from "../../src/config.ts";
+import { type Fault, type Seen as Passed, startCloud, startSite } from "../cloud.ts";
 import { actionResult } from "../messages.ts";
 import { type Line, MAIN, MIGRATIONS, sign, start, until } from "../server.ts";
 
@@ -17,7 +30,11 @@ const LIMIT = 3_000_000;
 const UID = process.getuid?.() === 0 ? 1000 : undefined;
 const as = UID === undefined ? {} : { uid: UID, gid: UID };
 
-const tmp = mkdtempSync("/tmp/real-bazel-");
+const [mode, ...others] = process.argv.slice(2);
+const SITE = mode === "site";
+const BAZELS = SITE ? others : process.argv.slice(2);
+
+const tmp = realpathSync(mkdtempSync("/tmp/real-bazel-"));
 const give = (path: string) => UID !== undefined && chownSync(path, UID, UID);
 give(tmp);
 /** For the commands that are not Bazel; Bazel's own limit is in run(). */
@@ -46,20 +63,21 @@ const main = netrc(await idToken(MAIN));
 
 // --- The program, and a proxy in front of it that sees what Bazel sends.
 
-const cache = await start();
+const cloud = SITE ? await startCloud() : undefined;
+const cache = cloud ? await startSite(cloud.url, randomBytes(16).toString("hex")) : await start();
 const { ask } = cache;
-await ask({
+const project: Config = {
+	readers: [{ name: "ann", sha256: sha256(annsToken) }],
+	ci_rules: [
+		{ issuer: "https://gitlab.com", access: "read", claims: { project_id: MAIN.project_id } },
+		{ issuer: "https://gitlab.com", access: "write", claims: MAIN },
+	],
+};
+// A site has made its tables, and has no limit of its own.
+if (cloud) await ask({ host: HOST, projects: { one: project } });
+await (cloud?.worker ?? cache).ask({
 	host: HOST,
-	projects: {
-		one: {
-			max_requests: LIMIT,
-			readers: [{ name: "ann", sha256: sha256(annsToken) }],
-			ci_rules: [
-				{ issuer: "https://gitlab.com", access: "read", claims: { project_id: MAIN.project_id } },
-				{ issuer: "https://gitlab.com", access: "write", claims: MAIN },
-			],
-		},
-	},
+	projects: { one: { ...project, max_requests: LIMIT } },
 	sql: MIGRATIONS,
 });
 
@@ -109,16 +127,18 @@ async function open() {
 	if (!proxy.listening) await new Promise<void>((resolve) => proxy.listen(port, HOST, resolve));
 }
 
-async function stored() {
+type Stores = Pick<typeof cache, "ask">;
+async function stored({ ask }: Stores = cache) {
 	const sql = "SELECT (SELECT count(*) FROM results) AS results, (SELECT count(*) FROM files) AS files";
 	const { rows, objects } = await ask({ sql: [sql] });
 	return { ...(rows[0] as { results: number; files: number }), objects: objects.length };
 }
 
-async function empty() {
+async function empty(stores: Stores = cache) {
+	const { ask } = stores;
 	const { objects } = await ask({ sql: ["DELETE FROM results", "DELETE FROM files"] });
 	await ask({ objects: Object.fromEntries(objects.map((key) => [key, null])) });
-	const left = await stored();
+	const left = await stored(stores);
 	want(left.results + left.files + left.objects === 0, "the cache is empty");
 }
 
@@ -150,6 +170,8 @@ interface Build {
 	spawns: Spawn[];
 	hits: number;
 	seen: Seen[];
+	/** What a site sent to its cloud meanwhile. */
+	passed: Passed[];
 	/** To the program. The proxy opens one for each request, which shows that they are counted. */
 	connections: number;
 	seconds: number;
@@ -164,7 +186,14 @@ let nine = true;
 function run(login: string, args: string[], abandon?: AbortSignal): Promise<{ code: number | null; output: string }> {
 	const child = spawn(
 		bazel,
-		[`--output_base=${outputBase}`, "--nohome_rc", "--nosystem_rc", `--bazelrc=${bazelrc}`, ...args],
+		[
+			`--output_user_root=${join(tmp, "root")}`,
+			`--output_base=${outputBase}`,
+			"--nohome_rc",
+			"--nosystem_rc",
+			`--bazelrc=${bazelrc}`,
+			...args,
+		],
 		{
 			...as,
 			cwd: workspace,
@@ -202,6 +231,7 @@ const logged = ({ method, kind, hash, status, who }: Line): Seen => ({
 
 /** Notes the client's port of every connection to the program that this machine knows. One that ended stays a minute. */
 function noteConnections(clients: Set<string>) {
+	if (!existsSync("/proc/net")) return; // Only Linux tells.
 	const port = Number(new URL(cache.base()).port).toString(16).toUpperCase().padStart(4, "0");
 	for (const table of ["tcp", "tcp6"]) {
 		for (const line of readFileSync(`/proc/net/${table}`, "utf8").split("\n").slice(1)) {
@@ -235,6 +265,7 @@ async function build(login: string, args: string[] = [], plan: Plan = {}, during
 	await ask({ chance: plan.count ? 0 : 1 });
 	hold = plan.hold ?? Number.POSITIVE_INFINITY;
 	seen = [];
+	if (cloud) cloud.seen.length = 0;
 	if (plan.straight) await cache.forget();
 	const spawnLog = join(tmp, "spawns.json");
 	rmSync(spawnLog, { force: true });
@@ -260,8 +291,9 @@ async function build(login: string, args: string[] = [], plan: Plan = {}, during
 	const spawns = (JSON.parse(`[${readFileSync(spawnLog, "utf8").replace(/^\}\s*\{/gm, "},{")}]`) as Spawn[]).filter(
 		(one) => one.remoteCacheable,
 	);
+	const passed = cloud?.seen.slice() ?? [];
 	const hits = spawns.filter((one) => one.runner === "remote cache hit").length;
-	const warnings = [...output.matchAll(/^WARNING: .*(?:\n+[a-z].*)*/gm)]
+	const warnings = [...output.matchAll(/^WARNING: .*(?:\n+(?:[a-z]|\d{3} [A-Z]|Call not ).*)*/gm)]
 		.map(([text]) => text.replace(/:?\n+/g, ": "))
 		.filter((text) => !text.includes("transmitted in plaintext"));
 	const statuses = Object.entries(
@@ -271,9 +303,12 @@ async function build(login: string, args: string[] = [], plan: Plan = {}, during
 		`  ${seconds} s, exit ${code}, ${hits} of ${spawns.length} hits, ${clients.size} connections, ${seen.length} requests:`,
 		statuses.map(([kind, all]) => `${all?.length} ${kind}`).join(", "),
 	);
+	if (cloud) console.log(`  and ${passed.length} requests to the cloud`);
 	for (const line of new Set(warnings)) console.log(`  | ${line.slice(0, 700)}`);
 	if (code !== 0) console.log(output.slice(-4000).replace(/^/gm, "  | "));
-	return { code, output, warnings, spawns, hits, seen, connections: clients.size, seconds };
+	const built = { code, output, warnings, spawns, hits, seen, passed, connections: clients.size, seconds };
+	if (SITE) want(!with_(built, "GET", "cas", 404).length, "a site has every file of a result that it has served");
+	return built;
 }
 
 const green = (one: Build) => want(one.code === 0, `the build is green, not ${one.code}`);
@@ -587,18 +622,198 @@ async function spent(when: "before" | "middle", breaker: boolean): Promise<strin
 	return `${one.seen.length} requests, ${refused.length} refused, ${one.hits} hits`;
 }
 
+// --- The rows of a site. The proxy above stands between Bazel and the site, and the cloud's own behind it.
+
+const BLOCKED: Fault = { answer: { status: 403, body: "blocked" } };
+const DEAD: Fault = { stall: "head" };
+/** What the site says of a cloud that gives no answer, to uploads. Lookups are misses and need no words. */
+const NO_CLOUD = /^507 [\w ]+: the cloud (gave no usable answer: |does not answer, )/;
+
+function fault(...faults: Fault[]) {
+	cloud?.fail(...faults);
+}
+const inCloud = () => (cloud as NonNullable<typeof cloud>).worker;
+
+/** Another site: it holds nothing, and remembers nothing. */
+async function newSite() {
+	await empty();
+	await cache.restart(0);
+}
+let actions = 0;
+/** The cloud has every result, and the site as it is may lack them. */
+async function fillCloud() {
+	if (actions && (await stored(inCloud())).results >= actions) return;
+	await newSite();
+	const one = await build(main, ["--config=main"]);
+	green(one);
+	actions = one.spawns.length;
+	want((await stored(inCloud())).results >= actions, "every result is in the cloud");
+}
+const quiet = (one: Build) => want(!one.warnings.length, "no warning");
+/** Main's job heard that its uploads were refused for this reason, and only that. */
+function refused(one: Build, reason: (text: string) => boolean) {
+	const uploads = one.seen.filter(({ method }) => method === "PUT");
+	const statuses = new Set(uploads.map(({ status }) => status));
+	want(statuses.has(507) && statuses.isSubsetOf(new Set([200, 507])), `uploads got ${[...statuses]}`);
+	// A list of failed transfers has a reason for each of them.
+	const given = one.warnings
+		.filter((text) => text !== CUT_OFF)
+		.flatMap((text) =>
+			text
+				.replace(/^WARNING: Remote Cache: ((\d+|Multiple) errors during bulk transfer:)?/, "")
+				.split(/com\.google\.[\w.]+Exception:|: (?=\d{3} [A-Z])/)
+				.map((part) => part.replace(/^[: ]+|[: ]+$/g, ""))
+				.filter((part) => part && !CUT_OFF.endsWith(part)),
+		);
+	const others = given.filter((text) => !reason(text));
+	want(given.length > 0 && !others.length, `each warning gives the reason, and not: ${others.join(" | ")}`);
+}
+
+const siteRows: typeof rows = [
+	[
+		"11 main fills the cloud through the site, and an empty site gives all of it",
+		async () => {
+			await empty(inCloud());
+			await newSite();
+			const first = await build(main, ["--config=main"]);
+			green(first);
+			quiet(first);
+			actions = first.spawns.length;
+			want(first.hits === 0 && actions > 100, "the first build ran over 100 actions itself");
+			for (const [where, stores] of Object.entries({ site: cache, cloud: inCloud() })) {
+				const { results, objects } = await stored(stores);
+				want(results === actions && objects > 0, `the ${where} has every result: ${results} of ${actions}`);
+			}
+			await newSite();
+			await run(main, ["clean", "--expunge"]);
+			rmSync(outputBase, { recursive: true, force: true });
+			const second = await build(ann);
+			const third = await build(ann);
+			for (const one of [second, third]) {
+				green(one);
+				quiet(one);
+				want(one.hits === actions, "every action is a hit");
+			}
+			want(second.passed.length >= actions, "the empty site asked for each");
+			want(third.passed.length <= second.passed.length / 10, "the next build costs the cloud at most a tenth");
+			return `${actions} hits, ${second.passed.length} requests to the cloud, then ${third.passed.length}`;
+		},
+	],
+	[
+		"12 the cloud dies in the middle of a build",
+		async () => {
+			await fillCloud();
+			await newSite();
+			const one = await build(ann, [], { hold: 60 }, async () => {
+				await until("a request is held", async () => seen.length > 60);
+				fault(DEAD);
+				hold = Number.POSITIVE_INFINITY;
+			});
+			green(one);
+			quiet(one);
+			want(one.hits > 0 && one.hits < one.spawns.length, "some actions were hits and some ran here");
+			return `${one.hits} hits, ${one.spawns.length - one.hits} ran here, ${one.seconds} s`;
+		},
+	],
+	[
+		"13 the cloud dies in the middle of main's job",
+		async () => {
+			await empty(inCloud());
+			await newSite();
+			const one = await build(main, ["--config=main"], { hold: 150 }, async () => {
+				await until("a request is held", async () => seen.length > 150);
+				fault(DEAD);
+				hold = Number.POSITIVE_INFINITY;
+			});
+			green(one);
+			want(with_(one, "PUT", "cas", 200).length > 0, "some uploads were taken before");
+			refused(one, (text) => NO_CLOUD.test(text));
+			return `${with_(one, "PUT", "cas", 507).length} files refused, ${one.warnings.length} warnings, ${one.seconds} s`;
+		},
+	],
+	[
+		"14 the cloud is blocked before a build",
+		async () => {
+			await fillCloud();
+			await newSite();
+			green(await build(ann));
+			// Then every result must be confirmed anew.
+			await ask({ ahead: 86_400 });
+			fault(BLOCKED);
+			const warm = await build(ann);
+			green(warm);
+			quiet(warm);
+			want(warm.hits === warm.spawns.length, "the site gives all that it holds");
+			want(warm.passed.length > 0 && warm.passed.length < warm.spawns.length, "it asked, and then no more");
+			await newSite();
+			const cold = await build(ann);
+			green(cold);
+			quiet(cold);
+			want(cold.passed.length > 0 && cold.hits === 0, "an empty one gives nothing");
+			await newSite();
+			const job = await build(main, ["--config=main"]);
+			green(job);
+			refused(job, (text) => NO_CLOUD.test(text));
+			return `${warm.hits} hits warm, ${cold.hits} cold, ${warm.passed.length} and ${cold.passed.length} requests to the cloud`;
+		},
+	],
+	[
+		"15 a cloud that only trickles costs less than a minute",
+		async () => {
+			await fillCloud();
+			await newSite();
+			fault(BLOCKED);
+			const without = await build(ann);
+			await newSite();
+			fault({ method: "GET", trickle: 200 });
+			const one = await build(ann);
+			for (const each of [without, one]) {
+				green(each);
+				quiet(each);
+			}
+			want(one.passed.length > 0, "the site asked");
+			want(one.seconds < without.seconds + 60, `${one.seconds} s, and ${without.seconds} s without a cloud`);
+			return `${one.seconds} s, and ${without.seconds} s without a cloud`;
+		},
+	],
+	[
+		"16 max_requests of the cloud in the middle of a build",
+		async () => {
+			const spend = (left: number) =>
+				inCloud().ask({ chance: 0, sql: [`UPDATE state SET requests = ${LIMIT - left * 1000}`] });
+			await fillCloud();
+			await newSite();
+			await spend(60);
+			const reader = await build(ann);
+			green(reader);
+			quiet(reader);
+			want(reader.hits > 0 && reader.hits < reader.spawns.length, "some actions were hits and some ran here");
+
+			await inCloud().ask({ chance: 1, sql: ["DELETE FROM usage", "UPDATE state SET requests = 0"] });
+			await empty(inCloud());
+			await newSite();
+			await spend(150);
+			const job = await build(main, ["--config=main"]);
+			green(job);
+			want(with_(job, "PUT", "cas", 200).length > 0, "some uploads were taken before");
+			refused(job, (text) => text.includes(SPENT));
+			return `${reader.hits} hits, then ${job.seen.filter(({ status }) => status === 507).length} uploads refused`;
+		},
+	],
+];
+
 // --- Go.
 
 const table: string[] = [];
 let red = 0;
-for (bazel of process.argv.slice(2)) {
+for (bazel of BAZELS) {
 	const version = spawnSync(bazel, ["--version"], { encoding: "utf8", ...limited }).stdout.trim();
 	nine = !version.includes(" 8.");
 	outputBase = join(tmp, `out-${version.replace(/\W+/g, "-")}`);
 	rmSync(workspace, { recursive: true, force: true });
 	cpSync(join(import.meta.dirname, "workspace"), workspace, { recursive: true });
 	spawnSync("chown", ["-R", `${UID ?? process.getuid?.()}`, workspace], limited);
-	for (const [name, row, only9] of rows) {
+	for (const [name, row, only9] of SITE ? siteRows : rows) {
 		if (only9 && !nine) {
 			table.push(`${version}  skipped  ${name}: ${only9}`);
 			console.log(`\n${table.at(-1)}`);
@@ -611,7 +826,11 @@ for (bazel of process.argv.slice(2)) {
 			// Whatever the last row did to the program, its clock or the proxy.
 			await cache.restart(0);
 			await open();
-			await ask({ sql: ["DELETE FROM usage", "UPDATE state SET requests = 0, rows = 0, puts_today = 0"] });
+			cloud?.fail();
+			await (cloud?.worker ?? cache).ask({
+				chance: 1,
+				sql: ["DELETE FROM usage", "UPDATE state SET requests = 0, rows = 0, puts_today = 0"],
+			});
 			line = `green  ${name}: ${await row()}`;
 		} catch (error) {
 			red++;
@@ -622,8 +841,10 @@ for (bazel of process.argv.slice(2)) {
 		table.push(`${version}  ${line}  (${Math.round((Date.now() - began) / 1000)} s)`);
 		console.log(table.at(-1));
 	}
-	await run(main, ["shutdown"]);
+	// This ends its server too, and it may delete the folders that it made read-only.
+	await run(main, ["clean", "--expunge"]);
 }
 console.log(`\n${table.join("\n")}`);
+await Promise.all([cache.stop(), cloud?.stop()]);
 rmSync(tmp, { recursive: true, force: true });
 process.exit(red || !table.length ? 1 : 0);

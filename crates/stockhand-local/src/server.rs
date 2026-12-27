@@ -36,8 +36,9 @@ const CONNECTIONS: usize = 512;
 const IDLE: Duration = Duration::from_secs(180);
 /// For the next piece of a request's body.
 const PIECE: Duration = Duration::from_secs(30);
-/// What is read of a body that nobody wants. A client that is still sending may never see its answer.
-const UNWANTED: u64 = 100_000_000;
+/// What is read of a body that nobody wants. A client that is still sending may never see its answer, and sends all of it
+/// again.
+const UNWANTED: u64 = 2_000_000_000;
 /// For what still runs at a stop. Podman kills after 10 s.
 const LAST: Duration = Duration::from_secs(8);
 

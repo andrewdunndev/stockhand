@@ -1,7 +1,7 @@
 // Starts and stops the program under test, and stands in for GitLab. TARGET is the command to start, and is given
 // PORT, STATE (a folder that outlives a restart) and KEYS_URL.
-import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -60,9 +60,17 @@ export const freePort = () =>
 		});
 	});
 
+/** What a process holds in memory, in bytes. */
+export function memory(pid: number) {
+	const status = `/proc/${pid}/status`;
+	if (existsSync(status)) return Number(/VmRSS:\s+(\d+)/.exec(readFileSync(status, "utf8"))?.[1]) * 1024;
+	return Number(execFileSync("ps", ["-o", "rss=", "-p", `${pid}`], { encoding: "utf8" })) * 1024;
+}
+
 export type Line = Record<string, unknown>;
 export interface Program {
 	base: string;
+	pid: number;
 	/** All that it wrote. */
 	output: () => string;
 	/** Every JSON object that it wrote on a line of its own. */
@@ -121,7 +129,7 @@ export async function launch(command: string[], port: number, env: Record<string
 		running.delete(child);
 		return child.exitCode;
 	};
-	return { base, output: () => output, lines, stop, end };
+	return { base, pid: child.pid as number, output: () => output, lines, stop, end };
 }
 
 // --- GitLab's stand-in: a key made here, and the key set.
@@ -206,6 +214,7 @@ export async function start(target = TARGET, env: Record<string, string> = {}) {
 		/** The program's clock, in seconds. */
 		now: () => Date.now() / 1000 + (plan.ahead ?? 0),
 		base: () => program.base,
+		pid: () => program.pid,
 		output: () => program.output(),
 		/** What was logged since `forget`. */
 		async lines(): Promise<Line[]> {

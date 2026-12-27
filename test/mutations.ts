@@ -400,10 +400,95 @@ export const siteProbes: Record<string, Edit[]> = {
 		],
 		["\nfn secret(", `${GULLIBLE}\nfn secret(`],
 	],
-	"the head of an answer has no time limit": [["if left.is_zero() {", "if false {"]],
-	"an upload has no more time than a lookup": [["(Instant::now(), UPLOAD)", "(Instant::now(), HEAD)"]],
+	"the head of an answer has no time limit": [["waiting.filter(|_| left.is_zero())", "waiting.filter(|_| false)"]],
+	"an upload has no more time than a lookup": [["(Instant::now(), UPLOAD, ", "(Instant::now(), HEAD, "]],
 	"the text of a refusal has no time limit": [["timeout(PIECE, some.read", "timeout(100 * PIECE, some.read"]],
 	"the next piece of an answer has no time limit": [["patient(body, PIECE)", "patient(body, Duration::MAX)"]],
+	"an upload may stand still for minutes": [
+		["const UPLOAD: Duration = Duration::from_secs(30);", "const UPLOAD: Duration = Duration::from_secs(300);"],
+	],
+	"an upload that waits for its client counts as a slow cloud": [
+		["turn.cloud = polled.is_ready().then(waiting);", "if polled.is_ready() {\n turn.cloud = Some(waiting());\n }"],
+	],
+	"a client that breaks off counts as a bad cloud": [
+		["Some(why) => Failure::Client(why),", "Some(why) => Failure::Cloud(why),"],
+	],
+	"the clients that break off are counted": [
+		["return Said::Broken(why),", "{\n count(None);\n return Said::Broken(why)\n }"],
+	],
+	"a cloud that fails makes a 503": [["Ok((Answer::new(507, why), None))", "Ok((Answer::new(503, why), None))"]],
+	"a refusal has no words": [
+		["_ => (said(reply.status, reply.words.clone()),", "_ => (said(reply.status, String::new()),"],
+	],
+	"the site refuses what it cannot store": [
+		[
+			"        let answer = inner.lookups.pass_file(",
+			'        if let Ok(kept) = visit.project.db.clone().with(|db| db.batch(vec![stockhand_core::Stmt::new("SELECT 1 FROM state WHERE full")])).await && !kept.results.iter().all(|one| one.rows.is_empty()) {\n return Ok(busy());\n }\n        let answer = inner.lookups.pass_file(',
+		],
+	],
+	"a file is stored before the cloud's word": [
+		[
+			"        self.left = self.left.saturating_sub(piece.len() as u64);\n",
+			"        self.left = self.left.saturating_sub(piece.len() as u64);\n        let ends = self.left == 0;\n",
+		],
+		[
+			"            self.give(piece.to_vec());\n        }\n",
+			"            self.give(piece.to_vec());\n        }\n        if ends && let Some(copy) = &mut self.copy && copy.pieces.poll_reserve(cx).is_ready() {\n            let _ = copy.pieces.send_item(vec![]);\n            self.copy = None;\n        }\n",
+		],
+	],
+	"a file is stored though the cloud refused it": [
+		["answer.as_ref().is_ok_and(|answer| answer.status == 200) {", "answer.is_ok() {"],
+	],
+	"a result is stored though the cloud refused it": [
+		['reply.status == 200 && reply.outcome == "stored"', "reply.status == 200 || reply.outcome.is_empty()"],
+	],
+	"a known result is stored": [['reply.status == 200 && reply.outcome == "stored"', "reply.status == 200"]],
+	"a cloud that says nothing has stored it": [
+		['let outcome = if reply.outcome == "stored" {', 'let outcome = if reply.outcome != "known" {'],
+	],
+	"there is no end of uploads at once": [["const UPLOADS: usize = 256;", "const UPLOADS: usize = 400;"]],
+	"no upload is kept": [["if upload.keep().await {", "if false {"]],
+	"no result is kept": [["lookups.keep_result(&lookup, &body, &word).await;", "let _ = word;"]],
+	"the writer is not the cloud's": [
+		["                writer: reply.writer,\n", '                writer: "anna".into(),\n'],
+	],
+	"an older result stays though the cloud has another": [
+		["DELETE FROM results WHERE hash = ?1 AND body <> ?2", "DELETE FROM results WHERE hash = ?1 AND body <> ?2 AND 0"],
+	],
+	"a copy that breaks off is an error of the disk": [["Err(_) if flaw.take().is_some() => {}", ""]],
+	"the copy ends when the upload does, whatever came of it": [
+		[
+			'            self.flaw.note(Failure::Client("the upload has no copy".into()));\n            return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));\n',
+			"            self.ended = true;\n            return Poll::Ready(Ok(()));\n",
+		],
+	],
+	"the disk may hold up an upload for ever": [
+		["                self.slow = true;\n", "                return Poll::Pending;\n"],
+	],
+	"the disk may hold up each piece": [
+		["copy.patience = copy.patience.saturating_sub(since.elapsed());", "let _ = since;"],
+	],
+	"an upload waits in memory": [
+		[
+			"        let (upload, passed, mut copied) =",
+			`        let mut all = vec![];
+			let _ = tokio::io::AsyncReadExt::read_to_end(body, &mut all).await;
+			*body = Box::new(std::io::Cursor::new(all));
+			let (upload, passed, mut copied) =`,
+		],
+	],
+	"the copy waits in memory": [["const AHEAD: usize = 4;", "const AHEAD: usize = 80_000;"]],
+	"a copy gets only what the cloud has read": [
+		["passing.copy.is_some() && passing.left > 0", "passing.left > passing.left"],
+	],
+	"a cloud that has answered gets the rest": [["        if passing.answered {\n", "        if false {\n"]],
+	"who waits for bytes for the cloud is not woken": [["            waker.wake();\n", "            drop(waker);\n"]],
+	"a refused upload is not read to its end": [["const UNWANTED: u64 = 2_000_000_000;", "const UNWANTED: u64 = 0;"]],
+	"nobody hears that the cloud went away": [
+		["self.bad >= IN_A_ROW && self.leave(now)", "self.bad >= IN_A_ROW && self.leave(now) && false"],
+	],
+	"each bad answer is told while it is away": [["let new = self.away.is_none();", "let new = true;"]],
+	"nobody hears that the cloud came back": [["turn.tries && self.away.is_some()", "false"]],
 };
 
 /** And the rules of a site's lookups, with tests of their own too. */
@@ -414,8 +499,11 @@ export const lookupProbes: Record<string, Edit[]> = {
 	],
 	"midnight takes away what was just confirmed": [["let since = since.unwrap_or(day);", "let since = day;"]],
 	"it does not matter under which epoch a result was confirmed": [
-		["iif(results.epoch = cloud.epoch, asked, 0)", "ifnull(asked, 0)"],
-		["results.epoch = cloud.epoch\n", "1\n"],
+		["iif(results.change = cloud.changes, asked, 0)", "ifnull(asked, 0)"],
+		["results.change = cloud.changes\n", "1\n"],
+	],
+	"an epoch that came back makes older results good": [
+		["results.change = cloud.changes", "(cloud.changes - results.change) % 2 = 0", 2],
 	],
 	"an epoch is good for ever": [["within(heard.map(|(_, at)| at), now, HEARD)", "heard.is_some()"]],
 	"good results do not wait for the epoch": [["(good && heard)", "good"]],
@@ -424,10 +512,12 @@ export const lookupProbes: Record<string, Edit[]> = {
 		["if *heard.borrow() {", "if *heard.borrow() || heard.has_changed().is_err() {"],
 	],
 	"an old answer brings the old epoch back": [["WHERE changes = ?2 AND epoch <> ?1", "WHERE ?2 = ?2 AND epoch <> ?1"]],
-	"an old answer counts": [["if !current {", "if false {"]],
+	"an old answer counts": [
+		["let Some(change) = change else {", "let Some(change) = change.or(Some(seen.changes)) else {"],
+	],
 	"an epoch that came back makes an old answer count": [["AND changes <= ?2 + 1 AS counts", "AND ?2 = ?2 AS counts"]],
 	"an epoch that came back makes the result of a long fill good": [
-		["iif(changes <= ?7 + 1, ?4, '')", "iif(?7 = ?7, ?4, '')"],
+		["change = ?4,", "change = (SELECT changes + 0 * ?4 FROM cloud),"],
 	],
 	"a 404 leaves the result": [['DELETE FROM results WHERE hash = ?1")', 'DELETE FROM results WHERE hash = ?1 AND 0")']],
 	"a changed result stays": [
@@ -448,9 +538,9 @@ export const lookupProbes: Record<string, Edit[]> = {
 	"a slow disk counts as a slow cloud": [
 		[
 			"let wrong = match Pin::new(&mut self.body).poll_read(cx, buffer) {",
-			`let late = self.end.as_mut().poll(cx).is_ready();
+			`let over = self.end.as_mut().poll(cx).is_ready();
 			let wrong = match Pin::new(&mut self.body).poll_read(cx, buffer) {
-				_ if late => "late".into(),`,
+				_ if over => Failure::Cloud("late".into()),`,
 		],
 	],
 	"a result is stored before its files": [
@@ -462,6 +552,10 @@ export const lookupProbes: Record<string, Edit[]> = {
 			let mut all = Names::default();`,
 		],
 	],
+	"a login is sent on as it came": [
+		["        token_only(login)\n", "        token_only(login).map(|_| login.into())\n"],
+	],
+	"a token may be of any length": [["(1..=LONGEST).contains(&token.len())", "!token.is_empty()"]],
 	"trees are not opened": [["for trees in [false, true] {", "for trees in [false] {"]],
 	"what names too many files is fetched": [["if all.list.len() > MAX_FILES {", "if false {"]],
 	"a tree that is too large is fetched": [["if larger(&named.trees, MAX_TREE) {", "if false {"]],
@@ -481,6 +575,16 @@ export const lookupProbes: Record<string, Edit[]> = {
 	"a fill that has joined takes over a refusal": [
 		["Outcome::Refused(_) if !mine => {}", "Outcome::Refused(_) if false => {}"],
 	],
+	"an upload does not hear the epoch": [
+		[
+			"let change = self.hear(&p, &epoch, changes, began).await?;\n            //",
+			"let change = Some(changes);\n            //",
+		],
+	],
+	"an upload is kept though the epoch has changed": [
+		["change.filter(|_| kept)", "change.or(Some(changes)).filter(|_| kept)"],
+	],
+	"a cloud that is full wakes the timer here": [["answer.from != Some(CLOUD) && all", "all"]],
 	"a fill ends with the time of its lookup": [
 		[
 			"                work.await\n",
@@ -488,12 +592,46 @@ export const lookupProbes: Record<string, Edit[]> = {
 		],
 	],
 	"a lookup has no time limit": [["Instant::now() + LOOKUP;", "Instant::now() + 9 * LOOKUP;"]],
+	"the epoch is read though the time is over": [["            visit.late = true;\n", ""]],
+	"an answer waits until it is counted": [
+		["tokio::spawn(async move { count(&visit.visit(), add).await });", "count(&visit.visit(), add).await;"],
+	],
+	"an upload is not sent before its own store answers": [
+		["timeout(LAST, lookups.before(", "timeout(100 * LAST, lookups.before("],
+	],
+	"its own store may hold up an upload": [["timeout(PATIENCE, keep)", "timeout(100 * PATIENCE, keep)"]],
+	"an upload fails without its own epoch": [
+		["Ok(timeout(most, epoch(visit)).await.ok().and_then(Result::ok))", "let _ = most;\n epoch(visit).await.map(Some)"],
+	],
 	"a late lookup is not counted": [["cloud.looked_up(false, visit.out);", ""]],
+	"a late lookup counts though much has come": [["asked.is_some() && moved < ENOUGH", "asked.is_some()"]],
+	"a cloud that trickles is not away": [["asked.is_some() && moved < ENOUGH", "asked.is_some() && moved == 0"]],
+	"a head that is late counts though much has come": [
+		['late(&self.moved, before, "it did', 'late(&AtomicU64::new(before), before, "it did'],
+	],
+	"a refusal whose text is late counts though much has come": [
+		["ErrorKind::TimedOut => late(&self.moved, before, why),", "ErrorKind::TimedOut => Failure::Cloud(why),"],
+	],
+	"a piece that is late counts though much has come": [
+		["Some(before) => late(&self.moved, before, why),", "Some(_) => Failure::Cloud(why),"],
+	],
+	"a file that takes too long counts though much has come": [
+		["late(&self.moved, self.began, ", "late(&AtomicU64::new(self.began), self.began, "],
+	],
+	"no time-out counts": [["moved.load(Relaxed) - before < ENOUGH {", "moved.load(Relaxed) < before {"]],
+	"what the cloud takes of an upload does not count": [
+		["self.moved.fetch_add(turn.sent.saturating_sub(UNSENT) - before, Relaxed);", "let _ = before;"],
+	],
+	"an upload that the cloud has taken does not count": [
+		["self.moved.fetch_add(lock(&turn).sent.min(UNSENT), Relaxed);", ""],
+	],
+	"what lies in this machine's buffers counts": [["const UNSENT: u64 = 512 * 1024;", "const UNSENT: u64 = 0;"]],
 	"there is no end of questions at once": [["const QUESTIONS: usize = 64;", "const QUESTIONS: usize = 640;"]],
+	"there is no end of fills at once": [["const FILLS: usize = 128;", "const FILLS: usize = 1280;"]],
 	"there is no end of files at once": [["const FILES: usize = 32;", "const FILES: usize = 320;"]],
 	"held results are served for 8 days": [["const HELD: i64 = 7;", "const HELD: i64 = 8;"]],
 	"held results are served for 6 days": [["const HELD: i64 = 7;", "const HELD: i64 = 6;"]],
-	"a held result of an older epoch is served": [["results.epoch = cloud.epoch\n", "1\n"]],
+	"a held result of an older epoch is served": [["results.change = cloud.changes\n", "1\n"]],
 	"what the store has now is not looked at again": [
 		["if still.rows.is_empty() { not_stored() }", "if false { not_stored() }"],
 	],
@@ -506,10 +644,22 @@ export const lookupProbes: Record<string, Edit[]> = {
 	"its own disk counts as a bad cloud": [
 		[
 			"        let answer = put?;\n",
-			"        let answer = match put {\n Ok(answer) => answer,\n Err(_) => {\n for _ in 0..3 {\n self.cloud.broken(p.out);\n }\n return Ok(Outcome::Unsure);\n }\n };\n",
+			'        let answer = match put {\n Ok(answer) => answer,\n Err(_) => {\n for _ in 0..3 {\n self.cloud.broken(&Failure::Cloud("the disk".into()), p.out);\n }\n return Ok(Outcome::Unsure);\n }\n };\n',
 		],
 	],
 };
+
+/** Those of the two above that the race of a site must notice too. */
+export const siteMutations: Record<string, Edit[]> = Object.fromEntries(
+	[
+		"a known result is stored",
+		"a result is stored before its files",
+		"an epoch is good for ever",
+		"an epoch that came back makes older results good",
+		"it does not matter under which epoch a result was confirmed",
+		"what the store has now is not looked at again",
+	].map((name) => [name, { ...siteProbes, ...lookupProbes }[name]]),
+);
 
 /** The probes that only the scripted cases notice. Those over HTTP notice all the others. */
 export const scripted = new Set([

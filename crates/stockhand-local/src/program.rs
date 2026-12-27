@@ -21,12 +21,14 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::cloud::{Door, Http};
 use crate::database::{Database, Shared};
 use crate::files::Files;
+use crate::front::Front;
 use crate::metrics::{self, Metrics};
 use crate::outside::{World, ask};
 use crate::server::{self, Answer, respond};
-use crate::settings::Settings;
+use crate::settings::{Settings, Upstream};
 use crate::timer;
 
 const HELP: &str = "use stockhand serve <file>, stockhand health <file> or stockhand --version";
@@ -78,6 +80,8 @@ fn health(listen: SocketAddr) -> ExitCode {
 }
 
 fn serve(settings: Settings, world: World) -> Result<ExitCode> {
+    let upstream = settings.upstream.as_ref();
+    let cloud = upstream.map(|upstream| front(upstream, world)).transpose()?;
     // Held until the end.
     let _lock = lock(&settings.data)?;
     let mut projects = BTreeMap::new();
@@ -88,10 +92,18 @@ fn serve(settings: Settings, world: World) -> Result<ExitCode> {
     tell_removed(&settings).map_err(|error| unusable(&settings.data, error))?;
     let host = settings.host.clone();
     let runtime = Builder::new_multi_thread().enable_all().build().map_err(failed)?;
-    let ran = runtime.block_on(run(&settings, world, Site { host, projects }));
+    let ran = runtime.block_on(run(&settings, world, Site { host, projects }, cloud));
     // Does not wait for what `listen` gave up on.
     runtime.shutdown_background();
     ran.map(|()| ExitCode::SUCCESS)
+}
+
+fn front(upstream: &Upstream, world: World) -> Result<Front> {
+    let door = upstream.door_file.as_deref().map(Door::read).transpose()?;
+    Ok(Front::new(Http::new(
+        world.cloud_url.unwrap_or(&upstream.address),
+        door,
+    )?))
 }
 
 /// Makes sure that no other program uses the data. A project cannot have the lock's name.
@@ -149,13 +161,14 @@ fn tell_removed(settings: &Settings) -> std::io::Result<()> {
 struct Program {
     world: World,
     site: Site<Shared, Files>,
+    cloud: Option<Front>,
     who: Gitlab<World>,
     metrics: Metrics,
     /// Notified when the timer should not wait for its hour.
     room: Notify,
 }
 
-async fn run(settings: &Settings, world: World, site: Site<Shared, Files>) -> Result<()> {
+async fn run(settings: &Settings, world: World, site: Site<Shared, Files>, cloud: Option<Front>) -> Result<()> {
     let stop = CancellationToken::new();
     for kind in [SignalKind::terminate(), SignalKind::interrupt()] {
         let (mut signal, stop) = (signal(kind).map_err(failed)?, stop.clone());
@@ -170,6 +183,7 @@ async fn run(settings: &Settings, world: World, site: Site<Shared, Files>) -> Re
     let program = Arc::new(Program {
         world,
         site,
+        cloud,
         who,
         metrics: Metrics::default(),
         room: Notify::new(),
@@ -198,7 +212,7 @@ async fn bind(key: &str, address: SocketAddr) -> Result<TcpListener> {
 impl Program {
     async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Answer {
         let method = request.method().clone();
-        respond(&self.site, &(), &self.who, &self.world, request, |served| {
+        respond(&self.site, &self.cloud, &self.who, &self.world, request, |served| {
             self.metrics.count(method.as_str(), served);
             if served.wants_room {
                 self.room.notify_one();
@@ -211,7 +225,7 @@ impl Program {
         if request.uri().path() != "/metrics" {
             return server::text(404, "no such path, use /metrics\n");
         }
-        let mut answer = server::text(200, self.metrics.text(&self.site).await);
+        let mut answer = server::text(200, self.metrics.text(&self.site, self.cloud.as_ref()).await);
         let kind = HeaderValue::from_static(metrics::TYPE);
         answer.headers_mut().insert(CONTENT_TYPE, kind);
         answer

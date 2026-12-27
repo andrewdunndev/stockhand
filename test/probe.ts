@@ -2,8 +2,8 @@
 // mutations.ts those over HTTP or the scripted ones, and the breaker's own for each of its. A test must notice
 // every time. `node test/probe.ts rust` does it to the Rust program, and with the race's mutations too, which for the
 // Worker are in race.test.ts. RACE_SEEDS and RACE_STEPS are as there. `node test/probe.ts rust site` runs only the
-// probes about a site in front of a cloud, and `rust lookup` those about its lookups, each kind with its own tests.
-// One more word runs only the probes with that in their names.
+// probes about a site in front of a cloud, `rust lookup` those about its lookups, each kind with its own tests, and
+// `rust core` all others. One more word runs only the probes with that in their names.
 import { spawn } from "node:child_process";
 import {
 	cpSync,
@@ -28,6 +28,7 @@ import {
 	probes,
 	rustEdits,
 	scripted,
+	siteMutations,
 	siteProbes,
 } from "./mutations.ts";
 
@@ -86,7 +87,7 @@ async function vitest(
 	const failed = (JSON.parse(readFileSync(report, "utf8")) as Report).testResults
 		.flatMap((file) => file.assertionResults)
 		.filter((one) => one.status === "failed")
-		.map((one) => one.title);
+		.map((one) => `${one.title}: ${one.failureMessages[0]?.split("\n")[0]}`);
 	// Red without a case is a program that did not start, which says nothing about the rule.
 	if (!code !== !failed.length)
 		throw new Error(`exit ${code}, but ${failed.length} cases failed:\n${output.slice(-3000)}`);
@@ -94,7 +95,7 @@ async function vitest(
 	return failed;
 }
 interface Report {
-	testResults: { assertionResults: { status: string; title: string }[] }[];
+	testResults: { assertionResults: { status: string; title: string; failureMessages: string[] }[] }[];
 }
 // Not the comparison with Rust, which would notice every change of SQL, nor the shipped programs' own tests, which are
 // about their settings, nor those of a site, which has probes of its own.
@@ -110,7 +111,7 @@ type Job = [name: string, run: (worker: number) => Promise<string[]>, green?: tr
 
 /** What a site has beside the suite: a file of cases in Rust, and one over HTTP. */
 const own = { site: ["upstream", "test/cloud.test.ts"], lookup: ["lookup", "test/site.test.ts"] };
-type Test = "race" | "scripted" | "http" | keyof typeof own;
+type Test = "race" | "race site" | "scripted" | "http" | keyof typeof own;
 
 /** Builds a changed program, and gives it to the race, to the scripted cases, to the suite or to the tests of a site. */
 async function rust(worker: number, test: Test, name?: string, edits: Edit[] = []) {
@@ -137,6 +138,7 @@ async function rust(worker: number, test: Test, name?: string, edits: Edit[] = [
 		"build",
 		...{
 			race: ["--bin", "race", "--features", "small"],
+			"race site": ["--bin", "race", "--features", "small"],
 			scripted: ["--tests"],
 			http: ["--bin", "stockhand-test"],
 			site: ["--bin", "stockhand-test", "--test", "upstream"],
@@ -146,7 +148,7 @@ async function rust(worker: number, test: Test, name?: string, edits: Edit[] = [
 	if (code) throw new Error(`it does not build:\n${output.slice(-3000)}`);
 	const env = { TARGET: join(target, "debug/stockhand-test"), WITHOUT: "d1-bill" };
 	if (test === "http") return vitest("http", suite, undefined, env);
-	if (test !== "race") {
+	if (test !== "race" && test !== "race site") {
 		const [cases, file] = test === "scripted" ? [test] : own[test];
 		const { code, output } = await cargo("test", "--test", cases);
 		const failed = [...output.matchAll(/^test (.*) \.\.\. FAILED$/gm)].map((one) => one[1]);
@@ -155,7 +157,8 @@ async function rust(worker: number, test: Test, name?: string, edits: Edit[] = [
 	}
 	const { RACE_SEEDS = "40", RACE_STEPS = "1000" } = process.env;
 	// It ends with the first seed that notices, as in race.test.ts.
-	const raced = await run(join(target, "debug/race"), name ? ["500", "2000"] : [RACE_SEEDS, RACE_STEPS], copy);
+	const size = name ? ["500", "2000"] : [RACE_SEEDS, RACE_STEPS];
+	const raced = await run(join(target, "debug/race"), [...test.split(" ").slice(1), ...size], copy);
 	const said = raced.output.trim();
 	if (raced.code === 0) return [];
 	// Anything else is a race that ended without a verdict.
@@ -179,8 +182,14 @@ const about = (test: Test, probes: Record<string, Edit[]>): Job[] => [
 	[`the source as it is, ${test}`, (worker) => rust(worker, test), true],
 	...Object.entries(probes).map(([name, edits]): Job => [name, (worker) => rust(worker, test, name, edits)]),
 ];
-const alone: Record<string, Job[]> = { site: about("site", siteProbes), lookup: about("lookup", lookupProbes) };
-const jobs: Job[] = RUST
+const sites: Record<string, Job[]> = {
+	site: [
+		...about("site", siteProbes),
+		...about("race site", siteMutations).map(([name, ...rest]): Job => [`${name}, in the race`, ...rest]),
+	],
+	lookup: about("lookup", lookupProbes),
+};
+const core: Job[] = RUST
 	? [
 			["the source as it is, over HTTP", (worker) => rust(worker, "http"), true],
 			["the source as it is, scripted", (worker) => rust(worker, "scripted"), true],
@@ -192,7 +201,6 @@ const jobs: Job[] = RUST
 					(worker) => rust(worker, scripted.has(name) ? "scripted" : "http", name, edits),
 				],
 			),
-			...Object.values(alone).flat(),
 		]
 	: [
 			["the source as it is, over HTTP", () => http(), true],
@@ -212,8 +220,11 @@ const jobs: Job[] = RUST
 
 const wrong: string[] = [];
 const some = process.argv[4] ?? "";
-const next = (ONLY ? alone[ONLY] : jobs).filter(([name, , green]) => green || name.includes(some)).values();
-async function work(_: unknown, worker: number) {
+const kinds: Record<string, Job[]> = RUST ? { core, ...sites } : { core };
+const jobs = (ONLY ? kinds[ONLY] : Object.values(kinds).flat()).filter(
+	([name, , green]) => green || name.includes(some),
+);
+async function work(next: Iterable<Job>, worker: number) {
 	for (const [name, run, green = false] of next) {
 		const began = Date.now();
 		const failed = await run(worker).catch((error: Error) => error);
@@ -223,7 +234,13 @@ async function work(_: unknown, worker: number) {
 		console.log(`${good ? "" : "WRONG: "}${name}: ${found} (${Math.round((Date.now() - began) / 1000)} s)`);
 	}
 }
-await Promise.all(Array.from({ length: TOGETHER }, work));
+// Alone, since some cases measure time and compilers beside them take it.
+await work(
+	jobs.filter(([, , green]) => green),
+	0,
+);
+const next = jobs.filter(([, , green]) => !green).values();
+await Promise.all(Array.from({ length: TOGETHER }, (_, worker) => work(next, worker)));
 if (wrong.length) {
 	console.error(`not as it must be: ${wrong.join(", ")}`);
 	process.exit(1);

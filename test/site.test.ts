@@ -2,15 +2,17 @@
 // files. The clock of the site goes on by leaps, and the cloud's does not.
 import { renameSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { EPOCH, type Fault, sha256, startCloud, startSite } from "./cloud.ts";
 import { actionResult, type Named, tree } from "./messages.ts";
-import { MAIN, MIGRATIONS, sign, until } from "./server.ts";
+import { MAIN, MIGRATIONS, memory, sign, until } from "./server.ts";
 
 const DOOR = "the-door-value-0123456789";
 const HOST = "cache.test";
 const DAY = 86_400;
-const basic = (password: string) => `Basic ${btoa(`login:${password}`)}`;
+/** Without a name, as a site sends it on. */
+const basic = (password: string, name = "") => `Basic ${btoa(`${name}:${password}`)}`;
 const ANN = basic("ann's token");
 const BOB = basic("bob's token");
 /** Only the site knows her. */
@@ -93,9 +95,9 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 		return response.status;
 	}
 	/** Beside the status, how many seconds it took. */
-	async function timed(key: string) {
+	async function timed(key: string, login = ANN) {
 		const start = Date.now();
-		return [await look(key), (Date.now() - start) / 1000];
+		return [await look(key, login), (Date.now() - start) / 1000];
 	}
 	const later = (seconds: number) => site.ask({ ahead: (site.plan().ahead ?? 0) + seconds });
 	const held = async (table: string) =>
@@ -117,6 +119,35 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			"x-door": DOOR,
 		};
 		expect(cloud.seen.map(({ headers }) => headers)).toEqual([sent, sent]);
+	});
+
+	it("sends on the token alone, and refuses one that is too long", async () => {
+		const [short, long] = ["t".repeat(8192), "t".repeat(8193)];
+		const more = [short, long].map((token, i) => ({ name: `carl${i}`, sha256: sha256(token) }));
+		const plan = { readers: [...readers("ann"), ...more], ci_rules };
+		await cloud.worker.ask({ projects: { one: plan } });
+		await site.ask({ projects: { one: plan } });
+		const keys = [];
+		for (const name of ["x", "y", "z"]) keys.push(await share(name));
+		// The proxy takes heads of 16 KB, and answers others as Cloudflare might: without an epoch.
+		for (const key of keys) expect(await look(key, basic("ann's token", "n".repeat(60_000)))).toBe(200);
+		expect(new Set(cloud.seen.map(({ headers }) => headers.authorization))).toEqual(new Set([ANN]));
+
+		asked();
+		const refused = await get(`ac/${sha256("unknown")}`, basic(long, "login"));
+		expect([refused.status, await refused.text(), refused.headers.get("WWW-Authenticate")]).toEqual([
+			401,
+			"no valid token for this project, check the netrc entry for this host\n",
+			REALM["WWW-Authenticate"],
+		]);
+		expect(asked()).toEqual([]);
+		expect(await look(sha256("unknown"), basic(short, "login"))).toBe(404);
+		// GitLab's own tokens have some 30 claims, and are a third as long.
+		const claims = { ...MAIN, aud: `https://${HOST}/one`, job_id: "7", user_identities: "i".repeat(3500) };
+		const token = await sign(site.now(), claims);
+		expect(token.length).toBeGreaterThan(5000);
+		expect(await look(sha256("another"), basic(token, "gitlab"))).toBe(404);
+		expect(asked()).toHaveLength(2);
 	});
 
 	it("serves a second one without a request, and asks again the next day", async () => {
@@ -469,7 +500,7 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			const key = sha256("x");
 			const { headers } = await send(`cas/${sha256("a")}`, "a");
 			const epoch = { "X-Stockhand-Epoch": headers.get("X-Stockhand-Epoch") ?? "" };
-			cloud.fail({ wait: 1000, answer: { status: 404, headers: epoch } });
+			cloud.fail({ method: "GET", wait: 1000, answer: { status: 404, headers: epoch } });
 			const found = look(key);
 			await arrived(1);
 			await share("x");
@@ -525,14 +556,47 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			await Promise.all(fills);
 
 			const all = Array.from({ length: 200 }, (_, i) => timed(sha256(`unknown ${i}`)));
-			cloud.seen.length = 0;
-			await arrived(64);
+			// Files of the results above may still be asked for.
+			const questions = () => cloud.seen.filter(({ path }) => path.includes("/ac/")).length - results.length;
+			await until("they have arrived", async () => questions() >= 64, 10);
 			await new Promise((resolve) => setTimeout(resolve, 500));
-			expect(cloud.seen).toHaveLength(64);
+			expect(questions()).toBe(64);
 			for (const [status, seconds] of await Promise.all(all)) {
 				expect(status).toBe(404);
 				expect(seconds).toBeLessThan(9);
 			}
+		});
+	});
+
+	describe("results that wait for their files", () => {
+		/** The cloud has so many, all with these files, and `slow` is how it gives a file. Returns their keys. */
+		function many(count: number, files: Named[], slow: Fault) {
+			const keys = Array.from({ length: count }, (_, i) => sha256(`result ${i}`));
+			const body = (i: number) => actionResult(files, [], `${i}`);
+			cloud.fail(...keys.map((path, i) => ({ path, answer: { status: 200, headers: EPOCH, body: body(i) } })), slow);
+			return keys;
+		}
+
+		it("are 128 at once, more than a build looks up, and one more is a miss at once", async () => {
+			const answer = { status: 200, headers: EPOCH, body: "shared" };
+			const keys = many(140, [file("shared")], { wait: 4000, answer });
+			const all = await Promise.all(keys.map((key) => timed(key)));
+			const missed = all.filter(([status]) => status === 404);
+			expect(missed).toHaveLength(12);
+			for (const [, seconds] of missed) expect(seconds).toBeLessThan(3.5);
+			expect(await held("results")).toHaveLength(128);
+			expect(await errors()).toEqual(Array(12).fill("fill: too many other results wait for their files"));
+			expect(await Promise.all(keys.map((key) => look(key)))).toEqual(Array(140).fill(200));
+		});
+
+		it("hold no more than about 8 MB each in memory", async () => {
+			await look(await share("x"));
+			const files = Array.from({ length: 10_000 }, (_, i) => ({ hash: sha256(`${i}`), size: 100_000_000 }));
+			const answer = { status: 200, headers: EPOCH, body: "x".repeat(1000) };
+			const keys = many(60, files, { trickle: 1000, answer });
+			const before = memory(site.pid());
+			expect(await Promise.all(keys.map((key) => look(key)))).toEqual(Array(60).fill(404));
+			expect(memory(site.pid()) - before).toBeLessThan(60 * 10_000_000);
 		});
 	});
 
@@ -562,7 +626,7 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			await look(keys[3]);
 			await later(DAY);
 			cloud.fail({ trickle: 200 });
-			const all = await Promise.all(keys.slice(0, 3).map(timed));
+			const all = await Promise.all(keys.slice(0, 3).map((key) => timed(key)));
 			for (const [status, seconds] of all) {
 				expect(status).toBe(404);
 				expect(seconds).toBeLessThan(9);
@@ -570,6 +634,100 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			asked();
 			expect([await look(keys[3]), await look(sha256("e"))]).toEqual([200, 404]);
 			expect(asked()).toEqual([]);
+		});
+
+		it("is not away while a large file comes over a slow line", async () => {
+			const [body, other] = ["x".repeat(1_000_000), await share("y")];
+			const key = await share("x", [body]);
+			cloud.fail({ path: sha256(body), trickle: 1000, piece: 100_000 });
+			for (const [status, seconds] of await Promise.all(Array.from({ length: 4 }, () => timed(key)))) {
+				expect(status).toBe(404);
+				expect(seconds).toBeGreaterThan(7.5);
+			}
+			expect(await look(other)).toBe(200);
+			await until("it is there", async () => (await held("results")).includes(key), 15);
+			asked();
+			expect(await look(key)).toBe(200);
+			expect(asked()).toEqual([]);
+		});
+
+		it("is not to blame for a time-out while much comes over a slow line", async () => {
+			const [body, other] = ["x".repeat(1_400_000), await share("y")];
+			const key = await share("x", [body]);
+			const heads = ["a", "b", "c"].map(sha256);
+			const texts = ["d", "e", "f"].map(sha256);
+			const pieces = [];
+			for (const name of ["g", "h", "i"]) pieces.push(await share(name));
+			const slow = { path: sha256(body), trickle: 1000, piece: 100_000 };
+			const stalled = heads.map((path): Fault => ({ path, stall: "head" }));
+			cloud.fail(
+				slow,
+				...stalled,
+				...texts.map((path): Fault => ({ path, answer: { status: 507, headers: EPOCH, body: "full" }, trickle: 4000 })),
+				...["g", "h", "i"].map((name): Fault => ({ path: sha256(`a file of ${name}`), stall: "body" })),
+			);
+			const large = look(key);
+			await arrived(2);
+			const all = await Promise.all([...heads, ...texts, ...pieces].map((key) => look(key)));
+			expect(all).toEqual(Array(9).fill(404));
+			const fills = async () => (await errors()).filter((error) => /broke off: timed out$/.test(error));
+			await until("the pieces are given up", async () => (await fills()).length === 3, 10);
+			expect(await look(other)).toBe(200);
+			await large;
+
+			// With nothing else on the line, 3 such heads are enough.
+			await until("it is there", async () => (await held("results")).includes(key), 15);
+			await later(60);
+			cloud.fail(...stalled);
+			await Promise.all(heads.map((key) => look(key)));
+			expect(await errors()).toContainEqual(expect.stringMatching(/^cloud: the cloud is away, .* in time$/));
+		}, 60_000);
+
+		describe("during uploads", () => {
+			const names = [1, 2, 3, 4].map((i) => `result ${i}`);
+			let client: AbortController;
+			let send: (body: string) => Promise<unknown>;
+			beforeEach(async () => {
+				for (const name of names) await share(name, [name.repeat(20)]);
+				await look(sha256("not there"));
+				client = new AbortController();
+				const { signal } = client;
+				const headers = { Authorization: await job(site.now()) };
+				send = (body) =>
+					fetch(`${site.base()}/one/cas/${sha256(body)}`, { method: "PUT", body, headers, signal }).catch(() => {});
+			});
+			afterEach(() => client.abort());
+			/** Three lookups run out of time while uploads meet this fault. Returns whether the site then asks on. */
+			async function asksOn(fault: Fault, uploads: () => Promise<unknown>) {
+				cloud.fail({ method: "GET", trickle: 200 }, { method: "PUT", ...fault });
+				void uploads();
+				// The buffers of the system are full by then.
+				await new Promise((resolve) => setTimeout(resolve, 2000));
+				const [other = "", ...late] = names.map(sha256).reverse();
+				expect((await Promise.all(late.map((key) => timed(key)))).map(([status]) => status)).toEqual([404, 404, 404]);
+				cloud.fail();
+				return (await look(other)) === 200;
+			}
+
+			it("is not away while a large one goes over a slow line", async () => {
+				expect(await asksOn({ slow: 100 }, () => send("x".repeat(40_000_000)))).toBe(true);
+			});
+
+			it("is not away while it takes one small one after the other", async () => {
+				const all = async () => {
+					for (let i = 0; !client.signal.aborted; i++) await send(`${i}`.padEnd(100_000, "."));
+				};
+				expect(await asksOn({ wait: 300 }, all)).toBe(true);
+			});
+
+			it("is away when it takes nothing of them either", async () => {
+				// They begin while the lookups wait, so all that this machine holds of them has just been sent.
+				const all = async () => {
+					await new Promise((resolve) => setTimeout(resolve, 4000));
+					await Promise.all(["a", "b", "c", "d"].map((body) => send(body.repeat(300_000))));
+				};
+				expect(await asksOn({ within: "stall" }, all)).toBe(false);
+			});
 		});
 
 		it("leaves what is held for 7 days", async () => {
@@ -596,6 +754,84 @@ describe.skipIf(!process.env.TARGET)("a lookup of a site", () => {
 			expect(await look(x), "it hears the new one").toBe(200);
 			cloud.fail({ answer: { status: 403 } });
 			for (let i = 0; i < 4; i++) expect([await look(x), await look(y)]).toEqual([200, 404]);
+		});
+	});
+
+	describe("a site whose own store stands still", () => {
+		/** Nobody else gets at its database meanwhile. */
+		async function stalled<T>(what: () => Promise<T>) {
+			const db = new DatabaseSync(join(site.state, "one/db.sqlite"));
+			db.exec("BEGIN IMMEDIATE");
+			try {
+				return await what();
+			} finally {
+				db.exec("ROLLBACK");
+				db.close();
+			}
+		}
+		// Each request is counted too.
+		beforeEach(() => site.ask({ chance: 0 }));
+		afterEach(() => site.ask({ chance: 1 }));
+
+		it("ends each lookup within 9 s", async () => {
+			const key = await share("x");
+			cloud.fail({ path: sha256("a file of x"), wait: 500 });
+			const filling = timed(key);
+			await arrived(2);
+			const all = await stalled(async () => {
+				const first = timed(key, BOB);
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				return Promise.all([filling, first, timed(sha256("y"))]);
+			});
+			for (const [status, seconds] of all) {
+				expect([404, 503]).toContain(status);
+				expect(seconds).toBeLessThan(9.5);
+			}
+		});
+
+		it("does not read on for a lookup whose time is over", async () => {
+			const [first, second] = await stalled(async () => {
+				const first = timed(sha256("x"));
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				return Promise.all([first, timed(sha256("y"))]);
+			});
+			// The second had to wait for the first, and has never seen the store.
+			expect(first[0]).toBe(503);
+			expect(second[0]).toBe(404);
+			expect(second[1]).toBeLessThan(9.5);
+		});
+
+		it("hands on the cloud's 200 to an upload", async () => {
+			const headers = { Authorization: await job(site.now()) };
+			const send = async (path: string, body: string | Uint8Array<ArrayBuffer>) => {
+				const start = Date.now();
+				const sent = await fetch(`${site.base()}/one/${path}`, { method: "PUT", body, headers });
+				return [sent.status, sent.headers.get("X-Stockhand-Outcome"), (Date.now() - start) / 1000];
+			};
+			const soon = expect.toSatisfy((seconds: number) => seconds < 8.5, "within 8.5 s");
+			for (const [path, body] of [
+				[`ac/${sha256("x")}`, actionResult([])],
+				[`cas/${sha256("a file")}`, "a file"],
+			] as const) {
+				await stalled(async () => {
+					const sent = send(path, body);
+					await until("the cloud has it", async () => cloud.seen.length, 3);
+					expect(await sent).toEqual([200, "stored", soon]);
+				});
+				cloud.seen.length = 0;
+			}
+
+			// Also when it stands still only after the question, and another request is before this one.
+			cloud.fail({ method: "PUT", wait: 1000 });
+			const sent = send(`ac/${sha256("y")}`, actionResult([]));
+			await arrived(1);
+			await stalled(async () => {
+				const other = look(sha256("z"));
+				expect(await sent).toEqual([200, "stored", soon]);
+				await other;
+			});
+			await later(60);
+			expect([await look(sha256("x")), await look(sha256("y"))]).toEqual([200, 200]);
 		});
 	});
 

@@ -1,10 +1,12 @@
 //! The cloud behind a site: what its answers mean, and when the site asks it nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use serde_json::json;
+
 use crate::cache::sha256;
-use crate::{Outside, Result, lock};
+use crate::{Error, Outside, lock};
 
 /// Milliseconds for which the site asks nothing. Then one request tries, and the others wait for as long again.
 const PAUSE: i64 = 60_000;
@@ -19,7 +21,7 @@ pub struct Ask<'a, S> {
     /// `ac` or `cas`.
     pub kind: &'a str,
     pub hash: &'a str,
-    /// The Authorization header of whoever asks the site.
+    /// The Authorization header, made anew from the token of whoever asks the site.
     pub login: &'a str,
     /// The size and the bytes of an upload. Without them it is a lookup.
     pub upload: Option<(u64, S)>,
@@ -41,10 +43,32 @@ pub struct Reply<S> {
     pub words: String,
 }
 
+/// Why there is no answer.
+pub enum Failure {
+    Cloud(String),
+    /// The time ran out while much else moved. So the line is slow, and the cloud may be well.
+    Line(String),
+    /// The bytes of the upload did not come to their end. That says nothing about the cloud.
+    Client(String),
+}
+impl From<Error> for Failure {
+    fn from(Error(why): Error) -> Self {
+        Failure::Cloud(why)
+    }
+}
+impl Failure {
+    pub fn why(&self) -> &str {
+        let (Failure::Cloud(why) | Failure::Line(why) | Failure::Client(why)) = self;
+        why
+    }
+}
+
 pub trait Upstream {
     type Body;
     /// Sends one request, once. Fails if no whole head came back in time. Follows no redirect.
-    async fn send(&self, ask: Ask<'_, Self::Body>) -> Result<Reply<Self::Body>>;
+    async fn send(&self, ask: Ask<'_, Self::Body>) -> Result<Reply<Self::Body>, Failure>;
+    /// Bytes that are in memory already, to be sent.
+    fn whole(&self, bytes: Vec<u8>) -> Self::Body;
     /// The same bytes. But it fails, and notes why, if there are fewer or more, or if they take far too long.
     fn bounded(&self, body: Self::Body, least: u64, most: u64) -> (Self::Body, Flaw);
 }
@@ -52,12 +76,12 @@ pub trait Upstream {
 /// What was wrong with the bytes that the cloud gave, if anything. The store that read them cannot tell its own errors
 /// from the cloud's.
 #[derive(Clone, Default)]
-pub struct Flaw(Arc<Mutex<Option<String>>>);
+pub struct Flaw(Arc<Mutex<Option<Failure>>>);
 impl Flaw {
-    pub fn note(&self, why: String) {
-        lock(&self.0).get_or_insert(why);
+    pub fn note(&self, failure: Failure) {
+        lock(&self.0).get_or_insert(failure);
     }
-    pub fn take(&self) -> Option<String> {
+    pub fn take(&self) -> Option<Failure> {
         lock(&self.0).take()
     }
 }
@@ -100,6 +124,8 @@ pub enum Said<S> {
     Answer(Meaning, Reply<S>),
     /// There was no usable answer, and this is why.
     Bad(String),
+    /// The bytes of the upload did not come to their end, and this is why.
+    Broken(String),
     /// Nothing was sent, since the cloud is away.
     Away,
     /// Nothing was sent, since the cloud has just refused such a request with this status and these words.
@@ -109,6 +135,16 @@ pub enum Said<S> {
 pub struct Cloud<U> {
     upstream: U,
     trouble: Mutex<Trouble>,
+    counts: Mutex<BTreeMap<Sent, u64>>,
+}
+
+/// What requests are counted by. Without a status there was no usable answer.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Sent {
+    pub project: String,
+    pub kind: String,
+    pub upload: bool,
+    pub status: Option<u16>,
 }
 
 #[derive(Default)]
@@ -162,14 +198,15 @@ impl<U: Upstream> Cloud<U> {
         Cloud {
             upstream,
             trouble: Mutex::default(),
+            counts: Mutex::default(),
         }
     }
 
     /// Sends a request unless the cloud is away or has just refused its like. `who` is whose day it counts in.
     pub async fn ask(&self, who: &str, ask: Ask<'_, U::Body>, out: &impl Outside) -> Said<U::Body> {
-        let upload = ask.upload.is_some();
+        let (project, kind, upload) = (ask.project, ask.kind, ask.upload.is_some());
         let whose = |name, upload| Whose {
-            project: ask.project.into(),
+            project: project.into(),
             name,
             upload,
         };
@@ -183,23 +220,44 @@ impl<U: Upstream> Cloud<U> {
             Err(Some((status, words))) => return Said::Paused(status, words),
         };
         let sent = self.upstream.send(ask).await;
-        let mut trouble = lock(&self.trouble);
-        let now = out.now();
+        let count = |status| {
+            let (project, kind) = (project.into(), kind.into());
+            let sent = Sent {
+                project,
+                kind,
+                upload,
+                status,
+            };
+            *lock(&self.counts).entry(sent).or_default() += 1;
+        };
+        let bad = |failure: Failure| {
+            count(None);
+            self.broken(&failure, out);
+            Said::Bad(failure.why().into())
+        };
         let (meaning, mut reply) = match sent.map(|reply| (meaning(upload, &reply), reply)) {
             Ok((Some(meaning), reply)) => (meaning, reply),
             Ok((None, reply)) => {
-                trouble.bad(now);
-                return Said::Bad(format!("it answered {}, and not as the cache does", reply.status));
+                let why = format!("it answered {}, and not as the cache does", reply.status);
+                return bad(Failure::Cloud(why));
             }
-            Err(error) => {
-                trouble.bad(now);
-                return Said::Bad(error.0);
-            }
+            Err(Failure::Client(why)) => return Said::Broken(why),
+            Err(failure) => return bad(failure),
         };
+        count(Some(reply.status));
+        let mut trouble = lock(&self.trouble);
+        let now = out.now();
         match meaning {
             // This says nothing about the Worker.
             Meaning::TooLarge => reply.words = "the cloud takes no file this large".into(),
-            _ => trouble.good(&turn),
+            _ => {
+                if trouble.good(&turn) {
+                    out.log(
+                        false,
+                        &json!({ "kind": "cloud", "note": "the cloud answers again" }).to_string(),
+                    );
+                }
+            }
         }
         let refused = match meaning {
             Meaning::Spent => vec![person],
@@ -217,14 +275,33 @@ impl<U: Upstream> Cloud<U> {
         Said::Answer(meaning, reply)
     }
 
+    /// See `Upstream::whole`.
+    pub fn whole(&self, bytes: Vec<u8>) -> U::Body {
+        self.upstream.whole(bytes)
+    }
+
     /// See `Upstream::bounded`. A flaw does not count by itself: `broken` does that.
     pub fn bounded(&self, body: U::Body, least: u64, most: u64) -> (U::Body, Flaw) {
         self.upstream.bounded(body, least, most)
     }
 
-    /// Notes that the bytes of an answer were too few, too many or wrong. It is a bad answer after all.
-    pub fn broken(&self, out: &impl Outside) {
-        lock(&self.trouble).bad(out.now());
+    /// Notes a bad answer if the cloud is to blame. One whose bytes were too few, too many or wrong is one after all.
+    pub fn broken(&self, failure: &Failure, out: &impl Outside) {
+        if let Failure::Cloud(why) = failure
+            && lock(&self.trouble).bad(out.now())
+        {
+            left(why, out);
+        }
+    }
+
+    /// How many requests were sent.
+    pub fn counts(&self) -> BTreeMap<Sent, u64> {
+        lock(&self.counts).clone()
+    }
+
+    /// Whether the cloud is away, and no request has had an answer since. One may be sent all the same.
+    pub fn is_missed(&self) -> bool {
+        lock(&self.trouble).away.is_some()
     }
 
     /// Whether a request would not be sent, whoever asks.
@@ -236,15 +313,21 @@ impl<U: Upstream> Cloud<U> {
     pub fn looked_up(&self, in_time: bool, out: &impl Outside) {
         let mut trouble = lock(&self.trouble);
         trouble.late = if in_time { 0 } else { trouble.late + 1 };
-        if trouble.late >= IN_A_ROW {
-            trouble.leave(out.now());
+        if trouble.late >= IN_A_ROW && trouble.leave(out.now()) {
+            left("its answers to lookups took too long", out);
         }
     }
 }
 
+fn left(why: &str, out: &impl Outside) {
+    let what = "the cloud is away, lookups find only what is stored here and uploads are refused";
+    let line = json!({ "kind": "cloud", "error": format!("{what}: {why}") });
+    out.log(true, &line.to_string());
+}
+
 impl Trouble {
     /// May a request of any of these be sent? If not, the refusal that stands in its way, or None if the cloud is away.
-    fn begin(&mut self, all: &[&Whose], now: i64) -> std::result::Result<Turn, Option<(u16, String)>> {
+    fn begin(&mut self, all: &[&Whose], now: i64) -> Result<Turn, Option<(u16, String)>> {
         let refusals = all.iter().filter_map(|whose| self.refusals.get(whose));
         if let Some(refusal) = refusals.into_iter().find(|refusal| waits(refusal.since, now)) {
             return Err(Some((refusal.status, refusal.words.clone())));
@@ -267,23 +350,27 @@ impl Trouble {
         Ok(turn)
     }
 
-    fn good(&mut self, turn: &Turn) {
+    /// Returns whether the cloud is back.
+    fn good(&mut self, turn: &Turn) -> bool {
+        let back = turn.tries && self.away.is_some();
         self.bad = 0;
         // An answer to an older request does not count: the cloud may give single answers in time, but no whole lookup.
         if turn.tries {
             self.away = None;
         }
+        back
     }
 
-    fn bad(&mut self, now: i64) {
+    /// This and the next return whether the cloud was not away before.
+    fn bad(&mut self, now: i64) -> bool {
         self.bad += 1;
-        if self.bad >= IN_A_ROW {
-            self.leave(now);
-        }
+        self.bad >= IN_A_ROW && self.leave(now)
     }
 
-    fn leave(&mut self, now: i64) {
+    fn leave(&mut self, now: i64) -> bool {
+        let new = self.away.is_none();
         self.away.get_or_insert(now);
+        new
     }
 
     fn refuse(&mut self, whose: Whose, status: u16, words: &str, now: i64) {

@@ -1,25 +1,31 @@
 //! A simulated few months of two projects under each seed: the core as it is, the real SQL in the shipped `Database`,
 //! large files in memory, and a scheduler that may switch tasks before every call to either. Tasks stall for days,
 //! die, and see calls fail. As `test/race.ts`, with small limits: see `small` in Cargo.toml.
+//!
+//! With `site` before the numbers the projects are those of a site, without limits of their own, and each has a cloud: it
+//! stores, evicts, is emptied, removes members, fails and goes away. How lookups join and how long they wait is the
+//! shell's part, and not here.
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::poll_fn;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::ExitCode;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use stockhand_core::app::{Defaults, Head, Site, open, serve, tick};
-use stockhand_core::cache::{Body, sha256};
+use stockhand_core::cache::{Answer, Body, Visit, sha256};
 use stockhand_core::config::Config;
 use stockhand_core::identity::{Access, Identify, Identity};
+use stockhand_core::lookup::{self, Behind, Fetch, Found, Lookup, Lookups, Next, Outcome, Ready};
+use stockhand_core::upstream::{self, Ask, Failure, Flaw, Upstream};
 use stockhand_core::{Blobs, Db, Done, Error, Object, Outside, Page, Result, Stmt, Stored, Value};
 use stockhand_local::database::Database;
-use stockhand_test::{action_result, tree};
+use stockhand_test::{Sized, sized_result, tree};
 
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
@@ -62,7 +68,8 @@ fn goods(name: &'static str) -> Goods {
     let mut trees = BTreeMap::new();
     for i in 0..4 {
         let inner = hashes[i * 3..i * 3 + 3].to_vec();
-        let bytes = tree(&inner, &"n".repeat(if i % 2 == 0 { 5 } else { 17_000 }));
+        let sized: Vec<_> = inner.iter().map(|hash| (hash.clone(), files[hash].len())).collect();
+        let bytes = tree(&sized, &"n".repeat(if i % 2 == 0 { 5 } else { 17_000 }));
         trees.insert(sha256(&bytes), inner);
         files.insert(sha256(&bytes), bytes);
     }
@@ -73,6 +80,15 @@ fn goods(name: &'static str) -> Goods {
         hashes,
         trees,
         actions: (0..10).map(action).collect(),
+    }
+}
+
+impl Goods {
+    fn sized(&self, hashes: &[String]) -> Vec<Sized> {
+        hashes
+            .iter()
+            .map(|hash| (hash.clone(), self.files[hash].len()))
+            .collect()
     }
 }
 
@@ -87,6 +103,36 @@ struct Store {
     /// When each statement of the next batch runs.
     times: Arc<Mutex<VecDeque<i64>>>,
     seen: RefCell<Seen>,
+    /// Only if it is a site's.
+    cloud: RefCell<Cloud>,
+}
+
+/// What a site's cloud has, and all that it ever said.
+#[derive(Default)]
+struct Cloud {
+    /// The body, and who wrote it.
+    results: BTreeMap<String, (Vec<u8>, String)>,
+    files: BTreeSet<String>,
+    removed: Vec<&'static str>,
+    emptied: u32,
+    /// Each epoch, and since when.
+    epochs: Vec<(i64, String)>,
+    given: Vec<Given>,
+}
+/// A result that the cloud gave or took, when it was asked for that, and under which epoch.
+struct Given {
+    action: String,
+    body: Vec<u8>,
+    asked: i64,
+    epoch: String,
+    /// The last of the epochs that the site knew then.
+    known: usize,
+}
+impl Cloud {
+    /// An old one comes back when a member is let back in, as the Worker's does.
+    fn epoch(&self) -> String {
+        format!("{} {:?}", self.emptied, self.removed)
+    }
 }
 
 #[derive(Default)]
@@ -112,6 +158,8 @@ struct Seen {
     month: Used,
     /// By who and day.
     usage: BTreeMap<(String, i64), Used>,
+    /// Every epoch that a site took over from its cloud, in order.
+    epochs: Vec<String>,
 }
 
 struct World {
@@ -122,6 +170,12 @@ struct World {
     calm: Cell<bool>,
     failure: RefCell<Option<String>>,
     stores: [Store; 2],
+    /// A site's, until it starts anew.
+    lookups: Option<RefCell<Rc<Lookups<Line>>>>,
+    /// No cloud can be reached.
+    down: Cell<bool>,
+    /// The task whose turn it is.
+    running: RefCell<Rc<Flags>>,
 }
 
 /// What a scheduler and a test know of a task.
@@ -133,6 +187,8 @@ struct Flags {
     over: Cell<bool>,
     /// When its request stored an object that may still wait for its row.
     stored: Cell<Option<i64>>,
+    /// Its last lookup met a cloud that gave no good answer or is away, so that an older word of the cloud will do.
+    unsure: Cell<bool>,
 }
 
 type Job = Pin<Box<dyn Future<Output = ()>>>;
@@ -147,10 +203,16 @@ fn random(state: &Cell<u32>) -> f64 {
 }
 
 impl World {
-    fn new(seed: u32) -> Self {
+    fn new(seed: u32, site: bool) -> Rc<Self> {
         let state = Cell::new(seed.wrapping_mul(0x9e37_79b9));
         // A few dozen requests, writes and large uploads, or none of them too many.
-        let limit = |low| if random(&state) < 0.5 { 1_000_000_000 } else { low };
+        let limit = |low| {
+            if site || random(&state) < 0.5 {
+                1_000_000_000
+            } else {
+                low
+            }
+        };
         let stores = [0, 1].map(|number| {
             let times = Arc::new(Mutex::new(VecDeque::new()));
             let next = Arc::clone(&times);
@@ -168,16 +230,25 @@ impl World {
                     bucket,
                     ..Seen::default()
                 }),
+                cloud: RefCell::default(),
             }
         });
-        World {
+        for store in &stores {
+            let mut cloud = store.cloud.borrow_mut();
+            let first = (START, cloud.epoch());
+            cloud.epochs.push(first);
+        }
+        Rc::new_cyclic(|world| World {
             random: state,
             now: Cell::new(START),
             latest: Cell::new(START),
             calm: Cell::new(false),
             failure: RefCell::default(),
             stores,
-        }
+            lookups: site.then(|| RefCell::new(Rc::new(Lookups::new(Line(Weak::clone(world)))))),
+            down: Cell::new(false),
+            running: RefCell::default(),
+        })
     }
 
     fn random(&self) -> f64 {
@@ -229,7 +300,10 @@ impl World {
         let done = store.database.borrow_mut().batch(stmts);
         store.times.lock().unwrap().clear();
         let done = done?;
-        let Some((who, flags)) = client else { return Ok(done) };
+        // At a site nobody has a limit.
+        let Some((who, flags)) = client.filter(|_| self.lookups.is_none()) else {
+            return Ok(done);
+        };
         // The figures are still those from before the batch.
         let seen = store.seen.borrow();
         flags
@@ -269,14 +343,20 @@ impl World {
             "SELECT hash, used, writer, body FROM results",
             "SELECT emptying, requests, rows, puts, puts_today, objects FROM state",
             "SELECT day, requests, rows, who FROM usage",
+            "SELECT epoch FROM cloud",
         ];
         let done = store.database.borrow_mut().batch(stmts.map(Stmt::new).into());
         let rows = done.unwrap().results.into_iter();
         let tables = rows.map(|one| one.rows.into_iter().map(|row| row.values).collect());
-        let [broken, files, results, state, usage]: [Vec<Vec<Value>>; 5] =
+        let [broken, files, results, state, usage, epoch]: [Vec<Vec<Value>>; 6] =
             tables.collect::<Vec<_>>().try_into().unwrap();
         let mut guard = store.seen.borrow_mut();
         let seen = &mut *guard;
+        let site = self.lookups.is_some();
+        let epoch = text(&epoch[0][0]);
+        if seen.epochs.last() != Some(&epoch) {
+            seen.epochs.push(epoch);
+        }
 
         if !broken.is_empty() {
             self.fail("a result names a file that is gone or older than itself");
@@ -289,7 +369,12 @@ impl World {
             }
         } else {
             let young = self.latest.get() / DAY - 1;
-            for (hash, used) in &seen.used {
+            // A site deletes results when its cloud no longer has them.
+            for (hash, used) in seen
+                .used
+                .iter()
+                .filter(|(hash, _)| !site || !seen.results.contains_key(*hash))
+            {
                 let writer = seen.results.get(hash).map_or("", |(writer, _)| writer);
                 if *used >= young && !present.contains_key(hash) && !seen.ever_removed.contains(writer) {
                     self.fail("a row went within 2 days of its last use");
@@ -304,7 +389,7 @@ impl World {
         let results: BTreeMap<_, _> = results.iter().map(result).collect();
         for (hash, (writer, body)) in &seen.results {
             let replaced = results.get(hash).is_some_and(|(_, other)| other != body);
-            if replaced && !seen.ever_removed.contains(writer.as_str()) {
+            if replaced && !site && !seen.ever_removed.contains(writer.as_str()) {
                 self.fail("a later result replaced the first");
             }
         }
@@ -443,6 +528,315 @@ impl Blobs for Port {
     }
 }
 
+/// Waits until the scheduler comes back to this task.
+async fn turn() {
+    let mut waited = false;
+    let scheduled = |_: &mut Context<'_>| match std::mem::replace(&mut waited, true) {
+        true => Poll::Ready(()),
+        false => Poll::Pending,
+    };
+    poll_fn(scheduled).await;
+}
+
+/// The line from a site to its cloud.
+struct Line(Weak<World>);
+impl Upstream for Line {
+    type Body = Vec<u8>;
+    async fn send(&self, ask: Ask<'_, Vec<u8>>) -> std::result::Result<upstream::Reply<Vec<u8>>, Failure> {
+        let world = self.0.upgrade().unwrap();
+        let flags = Rc::clone(&world.running.borrow());
+        let asked = world.now.get();
+        turn().await;
+        let lost = || !world.calm.get() && (world.down.get() || world.chance(0.01));
+        let failed = || {
+            flags.unsure.set(true);
+            Err(Failure::Cloud("injected".into()))
+        };
+        if lost() {
+            return failed();
+        }
+        let reply = world.answer(ask, asked);
+        turn().await;
+        if lost() { failed() } else { Ok(reply) }
+    }
+    fn whole(&self, bytes: Vec<u8>) -> Vec<u8> {
+        bytes
+    }
+    fn bounded(&self, body: Vec<u8>, least: u64, most: u64) -> (Vec<u8>, Flaw) {
+        let flaw = Flaw::default();
+        if !(least..=most).contains(&(body.len() as u64)) {
+            flaw.note(Failure::Cloud("another size".into()));
+        }
+        (body, flaw)
+    }
+}
+
+impl World {
+    /// What the cloud says.
+    fn answer(&self, ask: Ask<'_, Vec<u8>>, asked: i64) -> upstream::Reply<Vec<u8>> {
+        let store = self
+            .stores
+            .iter()
+            .find(|store| store.goods.name == ask.project)
+            .unwrap();
+        let mut guard = store.cloud.borrow_mut();
+        let cloud = &mut *guard;
+        let epoch = cloud.epoch();
+        let known = store.seen.borrow().epochs.len().saturating_sub(1);
+        let (action, removed) = (ask.hash.to_string(), cloud.removed.contains(&ask.login));
+        let mut give = |body: &[u8]| {
+            cloud.given.push(Given {
+                action: action.clone(),
+                body: body.into(),
+                asked,
+                epoch: epoch.clone(),
+                known,
+            });
+        };
+        let writer = if ask.login == "ci" { "" } else { ask.login };
+        let nothing = || (vec![], "", String::new());
+        let (status, (body, outcome, writer)) = match (ask.kind, ask.upload) {
+            (_, Some(_)) if removed => (403, nothing()),
+            ("cas", Some(_)) => {
+                cloud.files.insert(action);
+                (200, (vec![], "stored", String::new()))
+            }
+            ("cas", None) if cloud.files.contains(ask.hash) => {
+                let mut bytes = store.goods.files[ask.hash].clone();
+                // Now and then one comes with a wrong byte, or without its last.
+                if !self.calm.get() && self.chance(0.02) {
+                    self.running.borrow().unsure.set(true);
+                    let last = bytes.pop();
+                    bytes.extend(last.filter(|_| self.chance(0.5)).map(|byte| !byte));
+                }
+                (200, (bytes, "", String::new()))
+            }
+            (_, None) => match cloud.results.get(ask.hash) {
+                Some((body, writer)) => {
+                    give(body);
+                    (200, (body.clone(), "", writer.clone()))
+                }
+                None => (404, nothing()),
+            },
+            (_, Some((_, body))) => match cloud.results.get(ask.hash) {
+                Some((_, first)) => (200, (vec![], "known", first.clone())),
+                None if !store.seen.borrow().bodies[&body].is_subset(&cloud.files) => (409, nothing()),
+                None => {
+                    give(&body);
+                    cloud.results.insert(action.clone(), (body, writer.into()));
+                    (200, (vec![], "stored", writer.into()))
+                }
+            },
+        };
+        upstream::Reply {
+            status,
+            epoch: Some(epoch),
+            realm: None,
+            outcome: outcome.into(),
+            writer,
+            confirmed: String::new(),
+            body,
+            words: String::new(),
+        }
+    }
+
+    /// Jobs at other sites store some of the results that the cloud lacks.
+    fn elsewhere(&self, store: &Store, cloud: &mut Cloud) {
+        for action in self.actions(store) {
+            if cloud.results.contains_key(action) || self.chance(0.5) {
+                continue;
+            }
+            let (files, trees, needed) = self.outputs(store);
+            let body = self.result(store, &files, &trees);
+            cloud.files.extend(needed.iter().cloned());
+            store.seen.borrow_mut().bodies.insert(body.clone(), needed);
+            cloud.results.insert(action.clone(), (body, String::new()));
+        }
+    }
+
+    /// Something happens to a cloud, without the site.
+    fn meanwhile(&self, store: &Store) {
+        let mut guard = store.cloud.borrow_mut();
+        let cloud = &mut *guard;
+        let roll = self.random();
+        if roll < 0.55 {
+            self.elsewhere(store, cloud);
+        } else if roll < 0.7 {
+            cloud.results.remove(self.pick(self.actions(store)));
+        } else if roll < 0.8 {
+            let file = self.pick(&store.goods.hashes);
+            let seen = store.seen.borrow();
+            cloud.results.retain(|_, (body, _)| !seen.bodies[body].contains(file));
+            cloud.files.remove(file);
+        } else if roll < 0.85 {
+            cloud.emptied += 1;
+            cloud.results.clear();
+            cloud.files.clear();
+        } else if roll < 0.95 {
+            cloud.removed = match cloud.removed.is_empty() {
+                true => vec![*self.pick(&MEMBERS)],
+                false => vec![],
+            };
+            let removed = &cloud.removed;
+            cloud
+                .results
+                .retain(|_, (_, writer)| !removed.contains(&writer.as_str()));
+        } else {
+            self.down.set(true);
+        }
+        let now = (self.now.get(), cloud.epoch());
+        if cloud.epochs.last().is_some_and(|(_, last)| *last != now.1) {
+            cloud.epochs.push(now);
+        }
+    }
+
+    /// Fewer for a site, so that more lookups find what an earlier one has left.
+    fn actions<'a>(&self, store: &'a Store) -> &'a [String] {
+        let all = &store.goods.actions;
+        if self.lookups.is_some() { &all[..3] } else { all }
+    }
+
+    /// Files and trees of an action, and all that a result with them needs.
+    fn outputs(&self, store: &Store) -> (Vec<String>, Vec<String>, BTreeSet<String>) {
+        let files: Vec<_> = (0..=self.below(3))
+            .map(|_| self.pick(&store.goods.hashes).clone())
+            .collect();
+        let mut trees = vec![];
+        if self.chance(0.4) {
+            let all: Vec<_> = store.goods.trees.keys().cloned().collect();
+            trees.push(self.pick(&all).clone());
+        }
+        let inner = trees.iter().flat_map(|hash| &store.goods.trees[hash]);
+        let needed = files.iter().chain(&trees).chain(inner).cloned().collect();
+        (files, trees, needed)
+    }
+    /// Never the same twice.
+    fn result(&self, Store { goods, .. }: &Store, files: &[String], trees: &[String]) -> Vec<u8> {
+        sized_result(&goods.sized(files), &goods.sized(trees), &self.random().to_string())
+    }
+
+    /// Whether a site may have served this. The cloud must have given it on the day of the lookup or later, or in the 7
+    /// days before if it gives no good answers now, under an epoch that the site knew during the lookup and that has not
+    /// gone and come back since. And the cloud itself must have had that epoch 5 minutes before the lookup or later.
+    fn stands(&self, store: &Store, action: &str, body: &[u8], since: &Since, unsure: bool) -> bool {
+        let (seen, cloud) = (store.seen.borrow(), store.cloud.borrow());
+        // The clock may be set back by 2 seconds.
+        let day = (since.now - 2) / DAY - if unsure { 7 } else { 0 };
+        let known = |given: &Given| {
+            let mut all = seen.epochs.iter().enumerate().skip(since.epoch);
+            all.any(|(at, epoch)| *epoch == given.epoch && at <= given.known + 1)
+        };
+        let ends = cloud.epochs.iter().skip(1).map(|(end, _)| *end).chain([i64::MAX]);
+        let lately: Vec<_> = cloud
+            .epochs
+            .iter()
+            .zip(ends)
+            .filter(|(_, end)| *end >= since.now - 302)
+            .collect();
+        cloud.given.iter().any(|given| {
+            let same = given.action == action && given.body == body && known(given);
+            let heard = unsure || lately.iter().any(|((_, epoch), _)| *epoch == given.epoch);
+            same && heard && (given.asked + 2) / DAY >= day
+        })
+    }
+}
+
+/// When a lookup began.
+struct Since {
+    now: i64,
+    /// Which of the epochs the site knew then.
+    epoch: usize,
+}
+
+/// A site in the hands of a task. It does one thing after the other, and joins nobody.
+struct Front {
+    actor: Actor,
+    lookups: Rc<Lookups<Line>>,
+}
+type Look = Lookup<Port, Port, Actor>;
+/// As the shell has it.
+const TRIES: usize = 3;
+
+struct Files<'a>(&'a Front, &'a Look);
+impl Fetch for Files<'_> {
+    async fn all(&self, files: Vec<lookup::Digest>) -> Outcome {
+        for file in &files {
+            let got = self.0.lookups.fetch(self.1, file).await;
+            if !matches!(got, Outcome::Settled) {
+                return got;
+            }
+        }
+        Outcome::Settled
+    }
+    type Room = ();
+    async fn room(&self) {}
+}
+
+impl Behind<Port, Port, Actor> for Front {
+    async fn lookup(
+        &self,
+        visit: &mut Visit<'_, Port, Port, Actor>,
+        hash: &str,
+        login: &str,
+    ) -> Result<Answer<Vec<u8>>> {
+        let (mut since, mut own) = (None, 0);
+        let ready = loop {
+            let look = self.lookups.look(visit, hash, since).await?;
+            since.get_or_insert(look.day);
+            if let Next::Answer(ready) = look.next {
+                break ready;
+            }
+            if own == TRIES {
+                self.actor.flags.unsure.set(true);
+                break Ready::Unsure;
+            }
+            own += 1;
+            let lookup = Lookup::new(visit, hash, login);
+            let outcome = match self.lookups.question(&lookup, |_| {}).await {
+                Found::Done(outcome) => outcome,
+                Found::New(new) => self.lookups.fill(&lookup, new, &Files(self, &lookup)).await,
+            };
+            if !matches!(outcome, Outcome::Settled) {
+                break Ready::Unsure;
+            }
+        };
+        self.lookups.finish(visit, hash, ready).await
+    }
+    async fn put_file(
+        &self,
+        visit: &mut Visit<'_, Port, Port, Actor>,
+        hash: &str,
+        size: i64,
+        body: &mut Vec<u8>,
+        login: &str,
+    ) -> Result<Answer<Vec<u8>>> {
+        let upload = Lookup::new(visit, hash, login);
+        let answer = self.lookups.pass_file(&upload, size as u64, body.clone()).await?;
+        if answer.status == 200 {
+            let body = std::mem::take(body);
+            self.lookups.keep_file(&upload, size, body, &Flaw::default()).await;
+        }
+        Ok(answer)
+    }
+    async fn put_result(
+        &self,
+        visit: &mut Visit<'_, Port, Port, Actor>,
+        hash: &str,
+        body: Vec<u8>,
+        login: &str,
+    ) -> Result<Answer<Vec<u8>>> {
+        let upload = Lookup::new(visit, hash, login);
+        let before = self.lookups.before(&upload).await;
+        let (answer, reply) = self.lookups.pass_result(&upload, &body).await?;
+        if let (Some(before), Some(reply)) = (before, reply)
+            && let Some(word) = self.lookups.word(&upload, before, reply).await
+        {
+            self.lookups.keep_result(&upload, &body, &word).await;
+        }
+        Ok(answer)
+    }
+}
+
 impl Outside for Actor {
     fn now(&self) -> i64 {
         self.world.now.get() * 1000
@@ -462,6 +856,9 @@ impl Outside for Actor {
     /// The timer reports its errors here, and so does a read that finds an object missing.
     fn log(&self, error: bool, line: &str) {
         let expected = line.contains(r#""over_budget":true"#) || line.contains(r#""confirmed":"!""#);
+        // A cloud that fails, or that has evicted a file by the time it is asked for.
+        let clouds = line.contains(r#""kind":"cloud""#) || line.contains(r#""kind":"fill""#);
+        let expected = expected || (clouds && self.world.lookups.is_some());
         if error && !expected && !self.flags.faulted.get() {
             self.world.fail(line);
         }
@@ -474,11 +871,11 @@ impl Outside for Actor {
     }
 }
 
-/// Lets everyone write.
-struct As(&'static str);
+/// Lets everyone write. At a site nobody has a limit.
+struct As(&'static str, bool);
 impl Identify for As {
     async fn identify(&self, _login: Option<&str>, _config: &Config, _aud: Option<&str>) -> Result<Option<Identity>> {
-        let own = (self.0 == "bob").then_some(BOBS_DAY);
+        let own = (self.0 == "bob" && !self.1).then_some(BOBS_DAY);
         Ok(Some(Identity {
             name: "test".into(),
             access: Access::Write,
@@ -507,12 +904,7 @@ impl Actor {
 
     /// Every call to a store: wait to be scheduled, then perhaps fail, before or after the deed.
     async fn call<T>(&self, store: usize, deed: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        let mut waited = false;
-        let scheduled = |_: &mut Context<'_>| match std::mem::replace(&mut waited, true) {
-            true => Poll::Ready(()),
-            false => Poll::Pending,
-        };
-        poll_fn(scheduled).await;
+        turn().await;
         let world = &self.world;
         let store = &world.stores[store];
         let faulty = !world.calm.get() && world.chance(0.01);
@@ -524,6 +916,11 @@ impl Actor {
         }
         let done = deed(store)?;
         world.check(store);
+        if let Some(lookups) = &world.lookups
+            && lookups.borrow().cloud.is_missed()
+        {
+            self.flags.unsure.set(true);
+        }
         if faulty { injected() } else { Ok(done) }
     }
 
@@ -531,7 +928,7 @@ impl Actor {
     fn site(&self, who: Option<&'static str>) -> Site<Port, Port> {
         let project = |(number, store): (usize, &Store)| {
             let config = json!({
-                "max_bytes": 150_000, "max_requests": store.max[0], "max_rows": store.max[1],
+                "max_bytes": if self.world.lookups.is_some() { 300_000 } else { 150_000 }, "max_requests": store.max[0], "max_rows": store.max[1],
                 "max_puts": store.max_puts, "removed": store.seen.borrow().removed,
             });
             let port = Port {
@@ -557,18 +954,26 @@ impl Actor {
         let who = *world.pick(&clients);
         let site = self.site(Some(who));
         let full_path = format!("/{}/{path}", world.stores[store].goods.name);
+        let get = body.is_none();
         let length = body.map(|body| body.len().to_string());
         let head = Head {
-            method: if body.is_some() { "PUT" } else { "GET" },
+            method: if get { "GET" } else { "PUT" },
             path: &full_path,
-            login: None,
+            // For a cloud: who asks.
+            login: Some(who),
             length: length.as_deref(),
         };
+        let front = world.lookups.as_ref().map(|lookups| Front {
+            actor: self.clone(),
+            lookups: Rc::clone(&lookups.borrow()),
+        });
+        flags.unsure.set(false);
         flags.over.set(false);
         let mut body = body.unwrap_or_default().to_vec();
-        let served = serve(&site, &(), head, &mut body, &As(who), self).await;
+        let served = serve(&site, &front, head, &mut body, &As(who, front.is_some()), self).await;
         let writer = served.headers.iter().find(|(name, _)| *name == "X-Stockhand-Writer");
-        if writer.is_some_and(|(_, writer)| removed.contains(&writer.as_str())) {
+        // To an upload a site hands on the name that the cloud gives, which may still have the member.
+        if (front.is_none() || get) && writer.is_some_and(|(_, writer)| removed.contains(&writer.as_str())) {
             world.fail("a result of a removed member was served or kept");
         }
         flags.stored.set(None);
@@ -579,6 +984,7 @@ impl Actor {
         };
         let fine = match status {
             503 => flags.faulted.get(),
+            403 => front.is_some(),
             status => [200, 404, 409, 507].contains(&status),
         };
         if !fine {
@@ -593,16 +999,7 @@ impl Actor {
         let Actor { world, flags } = &self;
         let store = &world.stores[number];
         let (start, epoch) = (world.now.get(), store.seen.borrow().epoch);
-        let files: Vec<_> = (0..=world.below(3))
-            .map(|_| world.pick(&store.goods.hashes).clone())
-            .collect();
-        let mut trees = vec![];
-        if world.chance(0.4) {
-            let all: Vec<_> = store.goods.trees.keys().cloned().collect();
-            trees.push(world.pick(&all).clone());
-        }
-        let inner = trees.iter().flat_map(|hash| &store.goods.trees[hash]);
-        let needed: BTreeSet<_> = files.iter().chain(&trees).chain(inner).cloned().collect();
+        let (files, trees, needed) = world.outputs(store);
         let mut order: Vec<_> = needed.iter().collect();
         for i in (1..order.len()).rev() {
             order.swap(i, world.below(i as i64 + 1) as usize);
@@ -614,12 +1011,14 @@ impl Actor {
                 !world.chance(0.05) && self.send(number, &format!("cas/{hash}"), Some(bytes)).await.status == 200;
             complete &= sent;
         }
-        let body = action_result(&files, &trees, &world.random().to_string());
+        let body = world.result(store, &files, &trees);
         store.seen.borrow_mut().bodies.insert(body.clone(), needed);
-        let action = world.pick(&store.goods.actions);
+        let action = world.pick(world.actions(store));
         let status = self.send(number, &format!("ac/{action}"), Some(&body)).await.status;
         let seen = store.seen.borrow();
-        let sound = !flags.faulted.get() && epoch == seen.epoch && world.now.get() - start < DAY;
+        // What a site says to an upload is its cloud's word.
+        let sound =
+            world.lookups.is_none() && !flags.faulted.get() && epoch == seen.epoch && world.now.get() - start < DAY;
         // The clock may be set back by 2 seconds.
         let marked = seen.used.get(action).is_some_and(|used| *used >= (start - 2) / DAY);
         if status == 200 && sound && seen.ever_removed.is_empty() && !marked {
@@ -636,10 +1035,18 @@ impl Actor {
         let store = &world.stores[number];
         // From before the request: counting it may take long after the result was read.
         let (until, epoch) = (world.now.get() + DAY, store.seen.borrow().epoch);
-        let action = world.pick(&store.goods.actions);
+        let since = Since {
+            now: world.now.get(),
+            epoch: store.seen.borrow().epochs.len().saturating_sub(1),
+        };
+        let action = world.pick(world.actions(store));
         let result = self.send(number, &format!("ac/{action}"), None).await;
         if result.status != 200 {
             return;
+        }
+        let unsure = flags.unsure.get() || flags.faulted.get();
+        if world.lookups.is_some() && !world.stands(store, action, &result.bytes, &since, unsure) {
+            return world.fail("a site served what its cloud did not give it, or gave it too long ago");
         }
         let Some(files) = store.seen.borrow().bodies.get(&result.bytes).cloned() else {
             return world.fail("a result came back changed");
@@ -742,28 +1149,52 @@ fn change(world: &World, store: usize) {
     seen.ever_removed.extend(&seen.removed);
 }
 
-/// Lets a task go on until it next waits for a store. Whether it ended.
-fn step(job: &mut Job) -> bool {
+/// Lets a task go on until it next waits for a store or a cloud. Whether it ended.
+fn step(world: &World, (flags, job): &mut (Rc<Flags>, Job)) -> bool {
+    world.running.replace(Rc::clone(flags));
     let waker = Waker::noop();
     job.as_mut().poll(&mut Context::from_waker(waker)).is_ready()
 }
 
 /// Runs one seed. Returns the first broken promise, if there is one.
-fn race(seed: u32, steps: u32) -> Option<String> {
-    let world = Rc::new(World::new(seed));
+fn race(seed: u32, steps: u32, site: bool) -> Option<String> {
+    let world = World::new(seed, site);
+    if site {
+        for store in &world.stores {
+            world.elsewhere(store, &mut store.cloud.borrow_mut());
+        }
+    }
     let mut tasks: Vec<(Rc<Flags>, Job)> = vec![];
     for _ in 0..steps {
         if world.failed() {
             break;
         }
-        let ahead = if world.chance(0.005) {
+        // Few leaps for a site, or hardly a lookup would end on its day.
+        let ahead = if world.chance(if site { 0.002 } else { 0.005 }) {
             world.below(4 * DAY)
-        } else if world.chance(0.02) {
+        } else if world.chance(if site { 0.004 } else { 0.02 }) {
             world.below(12 * HOUR)
+        } else if site && world.chance(0.997) {
+            // Nor within the minute and the 5 minutes that it counts.
+            world.below(3)
         } else {
             world.below(600)
         };
         world.advance(world.now.get() + ahead);
+        if site {
+            if world.chance(0.02) {
+                world.meanwhile(world.pick(&world.stores));
+            }
+            if world.down.get() && world.chance(0.02) {
+                world.down.set(false);
+            }
+            if world.chance(0.002) {
+                // It is killed, and starts anew.
+                tasks.clear();
+                let new = Lookups::new(Line(Rc::downgrade(&world)));
+                world.lookups.as_ref().unwrap().replace(Rc::new(new));
+            }
+        }
         // No upload waits a day for its row: a Worker is long dead by then, and so is a connection. Everything else may.
         let long_ago = world.latest.get() - 20 * HOUR;
         tasks.retain(|(flags, _)| flags.stored.get().is_none_or(|stored| stored >= long_ago));
@@ -773,9 +1204,9 @@ fn race(seed: u32, steps: u32) -> Option<String> {
             let actor = Actor::new(&world);
             let flags = Rc::clone(&actor.flags);
             let roll = world.random();
-            let mut job: Job = if roll < 0.35 {
+            let job: Job = if roll < 0.35 {
                 Box::pin(actor.build(store))
-            } else if roll < 0.6 {
+            } else if roll < if site { 0.75 } else { 0.6 } {
                 Box::pin(actor.read(store))
             } else if roll < 0.75 {
                 Box::pin(actor.fetch_cold(store))
@@ -783,7 +1214,7 @@ fn race(seed: u32, steps: u32) -> Option<String> {
                 Box::pin(actor.trespass(store))
             } else if roll < 0.8 {
                 Box::pin(actor.sql(store, Stmt::new("UPDATE state SET emptying = 1")))
-            } else if roll < 0.83 {
+            } else if roll < 0.83 && !site {
                 Box::pin(actor.spend(store))
             } else if roll < 0.84 {
                 change(&world, store);
@@ -791,8 +1222,9 @@ fn race(seed: u32, steps: u32) -> Option<String> {
             } else {
                 Box::pin(actor.tick())
             };
-            if !step(&mut job) {
-                tasks.push((flags, job));
+            let mut task = (flags, job);
+            if !step(&world, &mut task) {
+                tasks.push(task);
             }
             continue;
         }
@@ -800,7 +1232,7 @@ fn race(seed: u32, steps: u32) -> Option<String> {
         if tasks[at].0.slow.get() && world.chance(0.97) {
             continue;
         }
-        if world.chance(0.003) || step(&mut tasks[at].1) {
+        if world.chance(0.003) || step(&world, &mut tasks[at]) {
             drop(tasks.remove(at));
         }
     }
@@ -809,13 +1241,13 @@ fn race(seed: u32, steps: u32) -> Option<String> {
     world.calm.set(true);
     while !tasks.is_empty() && !world.failed() {
         let at = world.below(tasks.len() as i64) as usize;
-        if step(&mut tasks[at].1) {
+        if step(&world, &mut tasks[at]) {
             drop(tasks.remove(at));
         }
     }
     world.advance(world.now.get() + 25 * HOUR);
-    let mut last: Job = Box::pin(Actor::new(&world).tick());
-    while !world.failed() && !step(&mut last) {}
+    let mut last: (_, Job) = (Rc::default(), Box::pin(Actor::new(&world).tick()));
+    while !world.failed() && !step(&world, &mut last) {}
     for store in &world.stores {
         let keys = "SELECT key FROM files WHERE key IS NOT NULL ORDER BY key";
         let done = store.database.borrow_mut().batch(vec![Stmt::new(keys)]).unwrap();
@@ -837,13 +1269,15 @@ fn race(seed: u32, steps: u32) -> Option<String> {
 }
 
 fn main() -> ExitCode {
-    let numbers = std::env::args().skip(1).map(|word| word.parse());
+    let mut words = std::env::args().skip(1).peekable();
+    let site = words.next_if_eq("site").is_some();
+    let numbers = words.map(|word| word.parse());
     let Ok([seeds, steps]) = <[u32; 2]>::try_from(numbers.flatten().collect::<Vec<_>>()) else {
-        eprintln!("usage: race <seeds> <steps>");
+        eprintln!("usage: race [site] <seeds> <steps>");
         return ExitCode::from(2);
     };
     for seed in 1..=seeds {
-        if let Some(why) = race(seed, steps) {
+        if let Some(why) = race(seed, steps, site) {
             println!("seed {seed}: {why}");
             return ExitCode::FAILURE;
         }

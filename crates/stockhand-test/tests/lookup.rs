@@ -1,4 +1,4 @@
-//! Lookups of a site in one exact order: what comes between a question and its answer, and between the answer and the
+//! Lookups and uploads of a site in one exact order: what comes between a question and its answer, and between the answer and the
 //! look at the store.
 mod stores;
 
@@ -10,7 +10,7 @@ use serde_json::json;
 use stockhand_core::app::{Head, Served, Site, open, serve};
 use stockhand_core::cache::{Answer, Body, Visit, sha256};
 use stockhand_core::lookup::{Behind, Digest, Fetch, Found, Lookup, Lookups, Next, Outcome, Ready};
-use stockhand_core::upstream::{Ask, Flaw, Reply, Upstream};
+use stockhand_core::upstream::{Ask, Failure, Flaw, Reply, Upstream};
 use stockhand_core::{Blobs, Error, Result, Stored, Value};
 use stockhand_test::{action_result, sized_result};
 use stores::*;
@@ -23,6 +23,8 @@ struct Cloud {
     epoch: RefCell<String>,
     result: RefCell<Vec<u8>>,
     file: RefCell<Vec<u8>>,
+    /// What it says to an upload.
+    says: Cell<(u16, &'static str)>,
     meanwhile: RefCell<Option<Done>>,
     asked: Cell<usize>,
 }
@@ -30,27 +32,35 @@ struct Cloud {
 struct Line(Rc<Cloud>);
 impl Upstream for Line {
     type Body = Vec<u8>;
-    async fn send(&self, ask: Ask<'_, Vec<u8>>) -> Result<Reply<Vec<u8>>> {
+    async fn send(&self, ask: Ask<'_, Vec<u8>>) -> std::result::Result<Reply<Vec<u8>>, Failure> {
         self.0.asked.update(|n| n + 1);
         let body = if ask.kind == "ac" { &self.0.result } else { &self.0.file };
         // As the cloud says it now, though the answer comes later.
         let (body, epoch) = (body.borrow().clone(), self.0.epoch.borrow().clone());
         does(&self.0.meanwhile);
+        let (status, words) = match (&ask.upload, body.is_empty()) {
+            (Some(_), _) => self.0.says.get(),
+            (None, true) => (404, ""),
+            (None, false) => (200, ""),
+        };
         Ok(Reply {
-            status: if body.is_empty() { 404 } else { 200 },
+            status,
             epoch: Some(epoch),
             realm: None,
-            outcome: String::new(),
+            outcome: "stored".into(),
             writer: String::new(),
             confirmed: String::new(),
             body,
-            words: String::new(),
+            words: words.into(),
         })
+    }
+    fn whole(&self, bytes: Vec<u8>) -> Vec<u8> {
+        bytes
     }
     fn bounded(&self, body: Vec<u8>, least: u64, most: u64) -> (Vec<u8>, Flaw) {
         let flaw = Flaw::default();
         if !(least..=most).contains(&(body.len() as u64)) {
-            flaw.note("another size".into());
+            flaw.note(Failure::Cloud("another size".into()));
         }
         (body, flaw)
     }
@@ -109,8 +119,11 @@ fn bench(file: &[u8]) -> Bench {
     let stores = stores();
     let cloud = Rc::new(Cloud::default());
     cloud.epoch.replace("e1".into());
-    cloud.result.replace(sized_result(&sha256(file), file.len()));
+    cloud
+        .result
+        .replace(sized_result(&[(sha256(file), file.len())], &[], ""));
     cloud.file.replace(file.into());
+    cloud.says.set((200, ""));
     Bench {
         disk: Disk {
             stores: stores.clone(),
@@ -165,24 +178,48 @@ impl Behind<Stores, Disk, Quiet> for Bench {
         };
         self.lookups.finish(visit, hash, ready).await
     }
-    fn stored(&self, _project: &str, _hash: &str) {}
+    async fn put_result(
+        &self,
+        visit: &mut Visit<'_, Stores, Disk, Quiet>,
+        hash: &str,
+        body: Vec<u8>,
+        login: &str,
+    ) -> Result<Answer<Vec<u8>>> {
+        let lookup = Lookup::new(visit, hash, login);
+        let before = self.lookups.before(&lookup).await;
+        let (answer, reply) = self.lookups.pass_result(&lookup, &body).await?;
+        if let (Some(before), Some(reply)) = (before, reply)
+            && let Some(word) = self.lookups.word(&lookup, before, reply).await
+        {
+            self.lookups.keep_result(&lookup, &body, &word).await;
+        }
+        Ok(answer)
+    }
 }
 
 impl Bench {
     fn look(&self, hash: &str) -> Served<Vec<u8>> {
+        self.serve("GET", hash, None)
+    }
+    /// Uploads a result without files.
+    fn put(&self, hash: &str) -> Served<Vec<u8>> {
+        self.serve("PUT", hash, Some(action_result(&[], &[], "")))
+    }
+    fn serve(&self, method: &str, hash: &str, body: Option<Vec<u8>>) -> Served<Vec<u8>> {
         let project = open("one", &json!({}), &DEFAULTS, self.stores.clone(), self.disk.clone());
         let site = Site {
             host: None,
             projects: BTreeMap::from([("one".into(), project)]),
         };
         let path = format!("/one/ac/{hash}");
+        let length = body.as_ref().map(|body| body.len().to_string());
         let head = Head {
-            method: "GET",
+            method,
             path: &path,
             login: None,
-            length: None,
+            length: length.as_deref(),
         };
-        now(serve(&site, self, head, &mut vec![], &As(""), &Quiet))
+        now(serve(&site, self, head, &mut body.unwrap_or_default(), &As(""), &Quiet))
     }
     fn get(&self, hash: &str) -> u16 {
         self.look(hash).status
@@ -237,7 +274,7 @@ mod an_answer_from_before_the_last_change_of_the_epoch {
         assert_eq!(bench.get(ACTION), 200);
         bench.stores.sql("UPDATE results SET asked = asked - 1", &[]);
         assert_eq!(overtaken(&bench), 404);
-        let good = "SELECT hash FROM results WHERE epoch = 'e2'";
+        let good = "SELECT hash FROM results WHERE change = 2";
         assert_eq!(bench.stores.sql(good, &[]), [[OTHER.into()]]);
     }
 
@@ -269,7 +306,7 @@ fn an_epoch_that_comes_back_makes_no_older_answer_count() {
     let bench = bench(b"a");
     assert_eq!(bench.get(ACTION), 200);
     bench.stores.sql("UPDATE results SET asked = asked - 1", &[]);
-    // A miss: of a result, `Word::note` would see the same.
+    // A miss: a result would not be served for its old change either.
     let result = bench.cloud.result.take();
     let other = bench.clone();
     bench.cloud.meanwhile.replace(Some(Box::new(move || {
@@ -279,6 +316,22 @@ fn an_epoch_that_comes_back_makes_no_older_answer_count() {
     bench.get(ACTION);
     assert_eq!(bench.stores.sql("SELECT hash FROM results", &[]), [[ACTION.into()]]);
     assert_eq!(bench.get(ACTION), 200, "the miss is not remembered");
+}
+
+#[test]
+fn an_epoch_that_comes_back_brings_no_older_result_back() {
+    let bench = bench(b"a");
+    assert_eq!(bench.get(ACTION), 200);
+    // A member is removed, and the cloud deletes what it wrote. Then it is let back in.
+    bench.cloud.result.take();
+    for epoch in ["e2", "e1"] {
+        bench.cloud.epoch.replace(epoch.into());
+        assert_eq!(bench.put(OTHER).status, 200);
+    }
+    assert_eq!(bench.epoch(), [["e1".into(), Value::Int(3)]]);
+    bench.asked();
+    assert_eq!([bench.get(OTHER), bench.asked() as u16], [200, 0]);
+    assert_eq!([bench.get(ACTION), bench.asked() as u16], [404, 1], "it is asked about");
 }
 
 #[test]
@@ -368,12 +421,67 @@ mod a_fill {
     }
 }
 
+mod an_upload {
+    use super::*;
+
+    #[test]
+    fn hears_the_epoch_and_makes_older_results_due() {
+        let bench = bench(b"a");
+        assert_eq!(bench.get(ACTION), 200);
+        bench.cloud.epoch.replace("e2".into());
+        assert_eq!(bench.put(OTHER).status, 200);
+        bench.asked();
+        assert_eq!([bench.get(OTHER), bench.asked() as u16], [200, 0], "it is good");
+        assert_eq!([bench.get(ACTION), bench.asked() as u16], [200, 1], "it is asked about");
+    }
+
+    #[test]
+    fn is_not_kept_when_the_epoch_has_changed_since_it_was_sent() {
+        for changes in [1, 2] {
+            let bench = bench(b"a");
+            assert_eq!(bench.get(ACTION), 200);
+            let stores = bench.stores.clone();
+            bench.cloud.meanwhile.replace(Some(Box::new(move || {
+                // Once to another, or away and back.
+                let epoch = if changes == 1 { "e2" } else { "e1" };
+                let change = "UPDATE cloud SET epoch = ?1, changes = changes + ?2";
+                stores.sql(change, &[epoch.into(), Value::Int(changes)]);
+            })));
+            assert_eq!(bench.put(OTHER).status, 200);
+            assert_eq!(bench.stores.sql("SELECT hash FROM results", &[]), [[ACTION.into()]]);
+            let epoch: Value = if changes == 1 { "e2" } else { "e1" }.into();
+            assert_eq!(bench.epoch(), [[epoch, Value::Int(changes + 1)]]);
+        }
+    }
+
+    #[test]
+    fn counts_for_the_day_on_which_it_was_sent() {
+        let bench = bench(b"a");
+        assert_eq!(bench.put(OTHER).status, 200);
+        let good = "SELECT asked = unixepoch() / 86400 AS good FROM results";
+        assert_eq!(bench.stores.sql(good, &[]), [[Value::Int(1)]]);
+    }
+
+    #[test]
+    fn that_does_not_fit_in_the_cloud_does_not_wake_the_timer_here() {
+        let bench = bench(b"a");
+        let full = "the cache is full, it takes files again when an hourly run finds enough unused for 2 days";
+        bench.cloud.says.set((507, full));
+        let served = bench.put(OTHER);
+        let Some(Body::Bytes(words)) = served.body else {
+            panic!("no body")
+        };
+        assert_eq!(String::from_utf8(words).unwrap(), format!("{full}\n"));
+        assert_eq!((served.status, served.wants_room), (507, false));
+    }
+}
+
 mod the_bytes_of_an_answer {
     use super::*;
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use std::time::Duration;
-    use stockhand_local::cloud::Http;
+    use stockhand_local::cloud::{ENOUGH, Http};
     use stockhand_local::files::Body;
     use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
     use tokio::time::{Instant, Sleep, sleep};
@@ -409,9 +517,23 @@ mod the_bytes_of_an_answer {
             let trickle = Trickle(Box::pin(sleep(Duration::ZERO)));
             let (mut body, flaw) = bounded(Box::new(trickle), 1_000_000);
             assert!(body.read_to_end(&mut vec![]).await.is_err());
-            assert_eq!(flaw.take().unwrap(), "the bytes came too slowly");
+            assert_eq!(flaw.take().unwrap().why(), "the bytes came too slowly");
             assert_eq!(start.elapsed().as_secs(), 60 + 1_000_000 / 32_768);
         });
+    }
+
+    #[test]
+    fn that_come_too_slowly_are_the_clouds_fault_only_if_little_else_has_moved() {
+        for (others, blamed) in [(ENOUGH - 1000, true), (ENOUGH, false)] {
+            run(async {
+                let http = Http::new("http://127.0.0.1", None).unwrap();
+                let trickle = Trickle(Box::pin(sleep(Duration::ZERO)));
+                let (mut body, flaw) = http.bounded(Box::new(trickle), 1000, 1000);
+                http.moved().fetch_add(others, std::sync::atomic::Ordering::Relaxed);
+                assert!(body.read_to_end(&mut vec![]).await.is_err());
+                assert_eq!(matches!(flaw.take(), Some(Failure::Cloud(_))), blamed);
+            });
+        }
     }
 
     #[test]

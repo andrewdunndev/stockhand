@@ -7,6 +7,7 @@ use stockhand_core::app::{Served, Site, figures};
 
 use crate::database::Shared;
 use crate::files::{Body, Files};
+use crate::front::Front;
 use crate::outside::World;
 
 /// How Prometheus knows the format.
@@ -40,7 +41,7 @@ impl Metrics {
 
     /// All of them, and what the projects hold now, as Prometheus reads it. A project that fails is left out:
     /// `/healthz` says why.
-    pub async fn text(&self, site: &Site<Shared, Files>) -> String {
+    pub async fn text(&self, site: &Site<Shared, Files>, cloud: Option<&Front>) -> String {
         let (mut runs, mut bytes, mut most) = (String::new(), String::new(), String::new());
         for (name, figures) in figures(site).await {
             let Ok(figures) = figures else { continue };
@@ -56,13 +57,26 @@ impl Metrics {
         for (labels, count) in self.0.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             let _ = writeln!(answers, "stockhand_answers_total{{{labels}}} {count}");
         }
-        [
+        let mut all = vec![
             ("last_run_timestamp_seconds gauge", runs),
             ("bytes gauge", bytes),
             ("max_bytes gauge", most),
             ("answers_total counter", answers),
-        ]
-        .map(|(kind, lines)| format!("# TYPE stockhand_{kind}\n{lines}"))
-        .concat()
+        ];
+        if let Some(cloud) = cloud.map(Front::cloud) {
+            let mut requests = String::new();
+            for (sent, count) in cloud.counts() {
+                let (project, kind) = (sent.project, sent.kind);
+                let method = if sent.upload { "PUT" } else { "GET" };
+                let status = sent.status.map_or("none".into(), |status| status.to_string());
+                let labels = format!("project=\"{project}\",kind=\"{kind}\",method=\"{method}\",status=\"{status}\"");
+                let _ = writeln!(requests, "stockhand_cloud_requests_total{{{labels}}} {count}");
+            }
+            let away = u8::from(cloud.is_missed());
+            all.push(("cloud_requests_total counter", requests));
+            all.push(("cloud_away gauge", format!("stockhand_cloud_away {away}\n")));
+        }
+        let lines = |(kind, lines)| format!("# TYPE stockhand_{kind}\n{lines}");
+        all.into_iter().map(lines).collect()
     }
 }

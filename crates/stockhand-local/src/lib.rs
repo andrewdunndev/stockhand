@@ -10,3 +10,4 @@ pub mod program;
 pub mod server;
 pub mod settings;
 pub mod timer;
+pub mod upload;

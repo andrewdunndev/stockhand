@@ -1,6 +1,6 @@
 //! The rules of the cache, without any I/O of their own: a database, a store for large files and the world outside
-//! come in through traits. The modules have the names of the files in `src/` that they are ported from, but `lookup` and
-//! `upstream` are only for a site.
+//! come in through traits. The modules have the names of the files in `src/` that they are ported from, but `lookup`,
+//! `upload` and `upstream` are only for a site.
 #![allow(async_fn_in_trait)] // The traits ask for no `Send`: nothing in a Worker has it.
 
 pub mod app;
@@ -10,6 +10,7 @@ pub mod identity;
 pub mod lookup;
 mod result;
 mod sql;
+pub mod upload;
 pub mod upstream;
 pub mod usage;
 
