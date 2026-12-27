@@ -1,11 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - A 200 to an upload has `X-Stockhand-Outcome`: `stored`, or `known` if it was there already.
 - The program for your own network can stand in front of the Worker, with the new setting `upstream`. It serves what it
   holds, gets the rest from the cloud, and passes uploads on. [How to set it up](docs/local.md#in-front-of-a-cloud).
 - That program reads up to 2 GB of an upload that it refuses, so that Bazel sees the reason. Until now it was 100 MB.
+- The program's database moves to version 3 when it starts, with or without `upstream`. After that, v0.3.0 does not
+  start on its data.
+- The Worker has no new migration. Upgrade it before you set up a site: an older one does not send the header above,
+  and the site then does not hold the results that its jobs upload until a later build asks for them.
+- A site in front of a cloud has not run in production yet.
 
 ## 0.3.0
 
