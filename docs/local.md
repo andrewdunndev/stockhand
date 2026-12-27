@@ -142,6 +142,16 @@ To set one up, first [install the Worker](../README.md#install). Then follow the
 5. In `.bazelrc`, `--remote_cache` names the site: `https://cache.internal.example.com/my-app`. So does the
    `machine` in `netrc`. The `aud` of the CI token keeps the cloud's name. Bazel no longer needs the `x-door` header:
    the site sends its own.
+6. The README's checks do not ask the cloud, and pass without one. So look up a result three times too, and read the
+   log:
+
+   ```sh
+   for i in 1 2 3; do curl -i --netrc "https://cache.internal.example.com/my-app/ac/$(printf %064d 0)"; done
+   sudo journalctl -u stockhand | grep '"kind":"cloud"'
+   ```
+
+   You want three times 404 `not stored`, and no line from the log. A 401 means that the cloud does not know your token.
+   A line `the cloud is away` ends with the reason: `it answered 403` is mostly a wrong door value.
 
 What else to know:
 
