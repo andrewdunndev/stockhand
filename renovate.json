@@ -1,4 +1,22 @@
 {
 	"$schema": "https://docs.renovatebot.com/renovate-schema.json",
-	"extends": ["gitlab>dunn.dev/pipeline:renovate-config"]
+	"extends": ["gitlab>dunn.dev/pipeline:renovate-config"],
+	"customManagers": [
+		{
+			"customType": "regex",
+			"description": "The Bazel versions that CI runs. This datasource takes the new checksum from the release's own .sha256 file.",
+			"managerFilePatterns": ["/^\\.gitlab-ci\\.yml$/"],
+			"matchStrings": ["- BAZEL: (?<currentValue>\\S+)\\n\\s+SHA256: (?<currentDigest>[a-f0-9]{64})"],
+			"depNameTemplate": "bazelbuild/bazel",
+			"datasourceTemplate": "github-release-attachments"
+		}
+	],
+	"packageRules": [
+		{
+			"description": "One of the two stays the last 8.x.",
+			"matchPackageNames": ["bazelbuild/bazel"],
+			"matchCurrentVersion": "/^8\\./",
+			"allowedVersions": "<9"
+		}
+	]
 }
