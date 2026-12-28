@@ -205,6 +205,13 @@ describe("breaker", { concurrency: 8 }, () => {
 		assert.deepEqual(cloud.writes, []);
 	});
 
+	test("the env of a user unit may name its folder", async (t) => {
+		const { breaker, config } = await setup(t);
+		appendFileSync(config, "STATE_DIRECTORY=$STATE_DIRECTORY\n");
+		const { code, output } = await breaker("run");
+		assert.equal(code, 0, output);
+	});
+
 	test("the bound for 5 minutes trips, and the mark is there before the list is filled", async (t) => {
 		const { cloud, breaker, marked, reach } = await setup(t);
 		reach(1001);
