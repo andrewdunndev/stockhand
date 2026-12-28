@@ -7,7 +7,7 @@ use crate::cache::{
     wants_room,
 };
 use crate::config::{self, Config};
-use crate::identity::{Access, Gitlab, Identify};
+use crate::identity::{Access, Gitlab, Identify, mistakes_in};
 use crate::lookup::Behind;
 use crate::result::is_hash;
 use crate::usage::{self, Figures};
@@ -46,7 +46,11 @@ pub struct Defaults {
 }
 
 pub fn open<D, B>(name: &str, config: &Json, defaults: &Defaults, db: D, bucket: B) -> Result<Opened<D, B>> {
-    let config = config::read(config).map_err(|mistake| Error(format!("project {name}: {mistake}")))?;
+    // The first, as the Worker does.
+    let config = config::read(config).map_err(|mistakes| {
+        let mistake = mistakes.into_iter().next().unwrap_or_default();
+        Error(format!("project {name}: {mistake}"))
+    })?;
     let project = Project {
         name: name.into(),
         db,
@@ -58,6 +62,15 @@ pub fn open<D, B>(name: &str, config: &Json, defaults: &Defaults, db: D, bucket:
         removed: config.removed.clone(),
     };
     Ok(Opened { config, project })
+}
+
+/// Every mistake in one project's settings, for a program that only checks them.
+pub fn mistakes(config: &Json) -> Vec<String> {
+    let mut all = config::read(config).err().unwrap_or_default();
+    if let Some(rules) = config.get("ci_rules").filter(|rules| !rules.is_null()) {
+        all.extend(mistakes_in(rules));
+    }
+    all
 }
 
 /// Logs every mistake in the projects' settings, for a program that reads them once.

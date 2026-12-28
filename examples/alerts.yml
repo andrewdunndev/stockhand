@@ -1,0 +1,35 @@
+# Prometheus alerts for the program in your own network. Its scrape job is here `stockhand`: set your own name.
+groups:
+  - name: stockhand
+    rules:
+      # The program is down, or nothing asks it. The window bridges a restart.
+      - alert: StockhandMetricsAbsent
+        for: 10m
+        expr: |
+          absent_over_time(stockhand_project_failed[5m])
+          or max_over_time(up{job="stockhand"}[5m]) == 0
+
+      # A mistake in its settings, or a database that cannot be read. The log says which. One in ci_rules is only there.
+      - alert: StockhandProjectFailed
+        for: 10m
+        expr: stockhand_project_failed == 1
+
+      # As in /healthz: the hourly run has not finished for 3 hours.
+      - alert: StockhandCleanupLate
+        for: 10m
+        expr: time() - stockhand_last_run_timestamp_seconds > 3 * 3600
+
+      # Only at a site in front of a cloud. Builds stay green, but uploads get a 507.
+      - alert: StockhandCloudAway
+        for: 15m
+        expr: stockhand_cloud_away == 1
+
+      # 503 is a failure, 507 an upload without room or without a cloud.
+      - alert: StockhandServerErrors
+        for: 10m
+        expr: sum without (kind, method, status) (increase(stockhand_answers_total{status=~"5.."}[10m])) > 0
+
+      # The hourly run begins to delete at 90%, so this has nothing old enough left. Uploads soon get a 507.
+      - alert: StockhandStorageNearlyFull
+        for: 2h
+        expr: stockhand_bytes{store="blobs"} / ignoring (store) stockhand_max_bytes > 0.95

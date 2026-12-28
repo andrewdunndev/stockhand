@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use hyper::Uri;
 use serde_json::{Map, Value as Json};
-use stockhand_core::{Error, Result};
+use stockhand_core::{Error, Result, app};
+
+use crate::cloud::Door;
 
 const KEYS: [&str; 6] = ["host", "listen", "metrics", "data", "upstream", "projects"];
 
@@ -30,77 +32,148 @@ pub struct Upstream {
 
 impl Settings {
     pub fn read(path: &str) -> Result<Self> {
-        let wrong = |error: String| Error(format!("{path}: {error}"));
-        let text = std::fs::read_to_string(path).map_err(|error| wrong(error.to_string()))?;
-        let json: Json = serde_json::from_str(&text).map_err(|error| wrong(format!("this is not JSON: {error}")))?;
-        let Json::Object(entries) = json else {
-            return Err(wrong("the settings must be a JSON object".into()));
-        };
-        parse(entries).map_err(wrong)
+        load(path)
+            .and_then(|entries| parse(&entries))
+            .map_err(|wrong| told(path, &wrong))
+    }
+
+    /// Fails with every mistake in the file, those inside the projects too. Starts nothing.
+    pub fn check(path: &str) -> Result<()> {
+        let wrong = load(path).map_or_else(|wrong| wrong, |entries| mistakes_in(&entries));
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(told(path, &wrong))
+        }
     }
 }
 
-fn parse(mut entries: Map<String, Json>) -> std::result::Result<Settings, String> {
-    if let Some(unknown) = entries.keys().find(|key| !KEYS.contains(&key.as_str())) {
-        return Err(format!(
+type Checked<T> = std::result::Result<T, Vec<String>>;
+
+fn told(path: &str, wrong: &[String]) -> Error {
+    let lines: Vec<String> = wrong.iter().map(|wrong| format!("{path}: {wrong}")).collect();
+    Error(lines.join("\n"))
+}
+
+fn load(path: &str) -> Checked<Map<String, Json>> {
+    let text = std::fs::read_to_string(path).map_err(|error| vec![error.to_string()])?;
+    match serde_json::from_str(&text) {
+        Ok(Json::Object(entries)) => Ok(entries),
+        Ok(_) => Err(vec!["the settings must be a JSON object".into()]),
+        Err(error) => Err(vec![format!("this is not JSON: {error}")]),
+    }
+}
+
+fn mistakes_in(entries: &Map<String, Json>) -> Vec<String> {
+    let mut wrong = parse(entries).err().unwrap_or_default();
+    let door = entries.get("upstream").and_then(|upstream| upstream.get("door_file"));
+    if let Some(Err(Error(error))) = door.and_then(Json::as_str).map(Door::read) {
+        wrong.push(error);
+    }
+    let projects = entries.get("projects").and_then(Json::as_object);
+    for (name, config) in projects.into_iter().flatten() {
+        let mistakes = app::mistakes(config).into_iter();
+        wrong.extend(mistakes.map(|mistake| format!("project {name}: {mistake}")));
+        if !entries.contains_key("host") && config.get("ci_rules").is_some_and(|rules| !rules.is_null()) {
+            wrong.push(format!("project {name}: ci_rules need host, the name of the cache"));
+        }
+    }
+    wrong
+}
+
+fn parse(entries: &Map<String, Json>) -> Checked<Settings> {
+    let mut wrong = vec![];
+    for unknown in entries.keys().filter(|key| !KEYS.contains(&key.as_str())) {
+        wrong.push(format!(
             "the settings have only the keys {}, not {unknown}",
             KEYS.join(", ")
         ));
     }
-    let projects = match entries.remove("projects") {
+    let none = Map::new();
+    let projects = match entries.get("projects") {
         Some(Json::Object(projects)) if !projects.is_empty() => projects,
-        Some(Json::Object(_)) | None => return Err("no project is configured, add one to projects".into()),
-        Some(_) => return Err("projects must be a JSON object, with a project's settings under its name".into()),
+        Some(Json::Object(_)) | None => {
+            wrong.push("no project is configured, add one to projects".into());
+            &none
+        }
+        Some(_) => {
+            wrong.push("projects must be a JSON object, with a project's settings under its name".into());
+            &none
+        }
     };
-    if let Some(name) = projects.keys().find(|name| !is_name(name)) {
-        return Err(format!(
+    for name in projects.keys().filter(|name| !is_name(name)) {
+        wrong.push(format!(
             "projects: {name:?} cannot be a project, use small letters, digits and dashes, and begin with a letter"
         ));
     }
-    let text = |key: &str| match entries.get(key) {
-        None => Ok(None),
-        Some(Json::String(text)) if !text.is_empty() => Ok(Some(text.as_str())),
-        Some(_) => Err(format!("{key} must be a text")),
+    let mut text = |key: &str| match entries.get(key) {
+        None => None,
+        Some(Json::String(text)) if !text.is_empty() => Some(text.as_str()),
+        Some(_) => {
+            wrong.push(format!("{key} must be a text"));
+            None
+        }
     };
-    let address = |key: &str, text: &str| {
-        let parsed = text.parse::<SocketAddr>();
-        parsed.map_err(|_| format!("{key} must be an IP address and a port, such as 0.0.0.0:8080, not {text}"))
+    let (host, listen, metrics, data) = (text("host"), text("listen"), text("metrics"), text("data"));
+    let mut address = |key: &str, text: &str| {
+        let parsed = text.parse::<SocketAddr>().ok();
+        if parsed.is_none() {
+            wrong.push(format!(
+                "{key} must be an IP address and a port, such as 0.0.0.0:8080, not {text}"
+            ));
+        }
+        parsed
     };
+    let listen = address("listen", listen.unwrap_or("0.0.0.0:8080"));
+    let metrics = metrics.and_then(|text| address("metrics", text));
     let upstream = match entries.get("upstream") {
         None => None,
-        Some(Json::Object(keys)) => Some(upstream(text("host")?, keys)?),
-        Some(_) => return Err("upstream must be a JSON object, {} if the cloud has no door value".into()),
+        Some(Json::Object(keys)) => upstream(entries.contains_key("host"), host, keys, &mut wrong),
+        Some(_) => {
+            wrong.push("upstream must be a JSON object, {} if the cloud has no door value".into());
+            None
+        }
     };
-    Ok(Settings {
-        host: text("host")?.map(String::from),
-        listen: address("listen", text("listen")?.unwrap_or("0.0.0.0:8080"))?,
-        metrics: text("metrics")?.map(|text| address("metrics", text)).transpose()?,
-        data: text("data")?.unwrap_or("/data").into(),
-        upstream,
-        projects: projects.into_iter().collect(),
-    })
+    match listen {
+        Some(listen) if wrong.is_empty() => Ok(Settings {
+            host: host.map(String::from),
+            listen,
+            metrics,
+            data: data.unwrap_or("/data").into(),
+            upstream,
+            projects: projects.clone().into_iter().collect(),
+        }),
+        _ => Err(wrong),
+    }
 }
 
-fn upstream(host: Option<&str>, keys: &Map<String, Json>) -> std::result::Result<Upstream, String> {
-    let Some(host) = host else {
-        return Err("upstream needs host, the name of the cloud".into());
-    };
-    let address = format!("https://{host}");
-    let parsed = address.parse::<Uri>().ok();
-    if !parsed.is_some_and(|uri| uri.authority().is_some_and(|name| name == host)) {
-        return Err(format!(
-            "host must be the name of the cloud alone, such as cache.example.com, not {host}"
-        ));
-    }
-    if let Some(unknown) = keys.keys().find(|key| *key != "door_file") {
-        return Err(format!("upstream has only the key door_file, not {unknown}"));
+fn upstream(named: bool, host: Option<&str>, keys: &Map<String, Json>, wrong: &mut Vec<String>) -> Option<Upstream> {
+    for unknown in keys.keys().filter(|key| *key != "door_file") {
+        wrong.push(format!("upstream has only the key door_file, not {unknown}"));
     }
     let door_file = match keys.get("door_file") {
         None => None,
         Some(Json::String(path)) if !path.is_empty() => Some(path.clone()),
-        Some(_) => return Err("upstream: door_file must be the path of a file".into()),
+        Some(_) => {
+            wrong.push("upstream: door_file must be the path of a file".into());
+            None
+        }
     };
-    Ok(Upstream { address, door_file })
+    let Some(host) = host else {
+        // One that is no text is told already.
+        if !named {
+            wrong.push("upstream needs host, the name of the cloud".into());
+        }
+        return None;
+    };
+    let address = format!("https://{host}");
+    let parsed = address.parse::<Uri>().ok();
+    if !parsed.is_some_and(|uri| uri.authority().is_some_and(|name| name == host)) {
+        wrong.push(format!(
+            "host must be the name of the cloud alone, such as cache.example.com, not {host}"
+        ));
+    }
+    Some(Upstream { address, door_file })
 }
 
 /// As it can stand in a path of the cache.

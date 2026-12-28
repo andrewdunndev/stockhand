@@ -21,7 +21,7 @@ To have the cache inside your own network instead, without Cloudflare, run the s
   another CI system cannot write to it. People can read with a token, and never write.
 - It speaks Bazel's HTTP cache protocol. It has no gRPC and no remote execution.
 - Whoever can run code in a job that writes can put any output into the cache, and every reader gets it.
-- It is new, and not run in production yet. CI tests it with Bazel 9.4.0 and 8.9.0 on Cloudflare's local simulator.
+- It is new, and not run in production yet. CI tests it with the newest Bazel and the last 8.x on Cloudflare's local simulator.
 
 ## What you need
 

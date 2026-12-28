@@ -10,10 +10,9 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"check": "npm run lint && npm run typecheck && npm test",
 		"lint": "biome check",
 		"typecheck": "wrangler types && tsc",
-		"test": "vitest run && node --test test/breaker.ts && node test/probe.ts"
+		"test": "vitest run"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.12",

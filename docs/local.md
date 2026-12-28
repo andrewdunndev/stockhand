@@ -7,7 +7,7 @@ the Worker, and the [reference](reference.md) holds for both.
 - Only CI jobs on gitlab.com can fill it, as with the Worker. The program must reach
   `https://gitlab.com` for the public keys, once an hour.
 - It speaks plain HTTP. Put a proxy with TLS in front, or the tokens cross your network readable.
-- It is new, and not run in production yet. CI tests it with Bazel 9.4.0 and 8.9.0.
+- It is new, and not run in production yet. CI tests it with the newest Bazel and the last 8.x.
 
 ## Start it
 
@@ -175,7 +175,17 @@ What else to know:
 
 The program reads its file once, so restart it after a change. What it cannot start with, it says on stderr, and it
 exits with 2. A mistake inside one project stops only that project: it answers 503, `/healthz` turns red, and the
-log names the mistake.
+log names the mistake. One in `ci_rules` refuses only the project's CI jobs, and only the log tells.
+
+So check the file before you restart. `stockhand check <file>` starts nothing, names every mistake, those inside the
+projects too, and exits with 2 if there is one. With the image:
+
+```sh
+sudo podman run --rm --security-opt label=disable -v /etc/stockhand/config.json:/etc/stockhand/config.json:ro \
+  registry.gitlab.com/dunn.dev/stockhand:<tag> check /etc/stockhand/config.json
+```
+
+It reads the `door_file` too. If you have one, add `--secret stockhand-door,uid=65532,mode=0400` after `--rm`.
 
 | Key | Default | What it is |
 | --- | --- | --- |
@@ -213,9 +223,12 @@ that opens TLS does not work.
 - With `"metrics": "0.0.0.0:9090"`, `GET /metrics` on that address answers in Prometheus' format. To reach it from the
   machine itself, add `PublishPort=127.0.0.1:9090:9090` to `stockhand.container`. It names your projects and asks for no
   token, so do not open it to others.
+- [`examples/alerts.yml`](../examples/alerts.yml) has alert rules for Prometheus. Put the name of your scrape job in
+  place of `stockhand` in the first one.
 
 | Metric | Labels |
 | --- | --- |
+| `stockhand_project_failed` | `project`: 1 if it has a mistake in its settings, other than in `ci_rules`, or its database cannot be read, else 0. One that fails has none of the next three metrics |
 | `stockhand_last_run_timestamp_seconds` | `project` |
 | `stockhand_bytes` | `project`, `store`: `blobs` or `db` |
 | `stockhand_max_bytes` | `project` |
@@ -231,6 +244,32 @@ starts. An older one does not start on a newer one's data.
 
 A stop lets running requests finish for 8 seconds. A program that is killed loses nothing that it has confirmed. When
 the machine loses power, the last few entries may be gone, and are built again.
+
+## Verify a release
+
+Program and image are signed with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/), and so is
+their provenance: the record of which commit and which CI job made them. For the image, from v0.5.0 on:
+
+```sh
+key=https://gitlab.com/dunn.dev/pipeline/-/raw/main/containers/estate.pub
+image=registry.gitlab.com/dunn.dev/stockhand:<tag>
+cosign verify --key $key --insecure-ignore-tlog=true $image
+cosign verify-attestation --key $key --insecure-ignore-tlog=true --type slsaprovenance1 $image
+```
+
+For the program, in the folder where you downloaded it:
+
+```sh
+files=https://gitlab.com/api/v4/projects/dunn.dev%2Fstockhand/packages/generic
+curl -fsSL -o signature.bundle "$files/stockhand/<tag>/stockhand-linux-amd64.bundle"
+curl -fsSL -o provenance.bundle "$files/provenance/<tag>/stockhand-linux-amd64.bundle"
+cosign verify-blob --key $key --insecure-ignore-tlog=true --bundle signature.bundle stockhand-linux-amd64
+cosign verify-blob-attestation --key $key --insecure-ignore-tlog=true --type slsaprovenance1 \
+  --bundle provenance.bundle stockhand-linux-amd64
+```
+
+The last two print `Verified OK`. cosign warns about the transparency log, a public record of signatures, because these
+are not entered there.
 
 ## Empty a project, or remove it
 

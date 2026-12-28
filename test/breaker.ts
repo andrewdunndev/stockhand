@@ -1,7 +1,7 @@
 // Runs breaker/stockhand-breaker against a small copy of the two Cloudflare APIs that it uses.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -164,6 +164,7 @@ async function setup(t: TestContext) {
 	return {
 		cloud,
 		breaker,
+		config: join(dir, "env"),
 		program,
 		marked: () => existsSync(mark),
 		args: () => readFileSync(args, "utf8"),
@@ -193,6 +194,22 @@ describe("breaker", { concurrency: 8 }, () => {
 		assert.match(output, /^1000 requests in 5 minutes .* 100000 this month/);
 		assert.equal(marked(), false);
 		assert.deepEqual(cloud.writes, []);
+	});
+
+	test("a name that it does not know is refused, and named", async (t) => {
+		const { cloud, breaker, config } = await setup(t);
+		appendFileSync(config, "export MAX_MONHT=5\n");
+		const { code, output } = await breaker("run");
+		assert.equal(code, 1, output);
+		assert.match(output, /MAX_MONHT is no setting/);
+		assert.deepEqual(cloud.writes, []);
+	});
+
+	test("the env of a user unit may name its folder", async (t) => {
+		const { breaker, config } = await setup(t);
+		appendFileSync(config, "STATE_DIRECTORY=$STATE_DIRECTORY\n");
+		const { code, output } = await breaker("run");
+		assert.equal(code, 0, output);
 	});
 
 	test("the bound for 5 minutes trips, and the mark is there before the list is filled", async (t) => {

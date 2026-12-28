@@ -77,8 +77,10 @@ async function vitest(
 			"--bail=1",
 			"--maxWorkers=1",
 			"--fsModuleCache=false",
+			// Shows an error outside any case, which the JSON report leaves out.
+			"--reporter=dot",
 			"--reporter=json",
-			`--outputFile=${report}`,
+			`--outputFile.json=${report}`,
 			...args,
 		],
 		copy,

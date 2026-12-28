@@ -6,28 +6,32 @@ Issues and merge requests: https://gitlab.com/dunn.dev/stockhand
 
 ## Development environment
 
-`mise install` provides Node at the pinned version. For the Rust program you need rustup, which gets the toolchain
-of `rust-toolchain.toml`, and a C compiler.
+`mise install` provides the tools of `mise.toml` at their pinned versions. You also need rustup, which gets the
+toolchain of `rust-toolchain.toml`, a C compiler, and for the breaker's tests bash 5 and curl.
+
+Run this before opening a merge request. CI's job `check` runs the same:
 
 ```
 npm ci --ignore-scripts
-npm run lint        # biome
-npm run typecheck   # wrangler types and tsc
-npm test            # the suite and the race, then the breaker's tests and the probes
+just check
 ```
 
-The breaker's tests need bash 5, curl and jq. CI also runs `shellcheck -x breaker/stockhand-breaker`.
+It lints and type-checks both languages, tests the alert rules, and runs the suite and the race against the Worker, and
+the breaker's tests. `npm test` alone is the suite and the race.
 
-Run `npm run check` (all three) before opening a merge request, and for Rust:
+The slow tests have recipes of their own. Run those that your change touches:
 
-```
-cargo fmt --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test -p stockhand-test   # the scripted cases
-cargo run -p stockhand-test --bin race --features small -- 40 1000   # the race: seeds and steps
-cargo run -p stockhand-test --bin race --features small -- site 40 1000   # a site's, with a cloud in memory
-node test/probe.ts rust        # breaks one rule of the Rust core at a time
-```
+| Recipe | What it does |
+| --- | --- |
+| `just probes` | Breaks one rule of the Worker or the breaker at a time |
+| `just rust-probes` | The same for the Rust program. `core`, `site` or `lookup` after it runs only those |
+| `just rust-test` | The scripted cases, and the suite against the Rust program |
+| `just race 40 1000` | The race of the Rust program, alone and as a site: seeds and steps |
+| `just kills` | [Kills](#kills) the program in the middle of uploads |
+| `just bazel <bazel>` | [Real Bazel](#real-bazel), by its path |
+
+In CI a skipped case fails the job, unless the job names its file in `MAY_SKIP`: `cloud` there stands for
+`test/cloud.test.ts`. Name a file only if another job runs what is skipped.
 
 `crates/stockhand-core` has the rules of `src/`, file by file and with the same SQL, which `test/sql.test.ts`
 compares: change both. `crates/stockhand-local` is the program that ships, and `crates/stockhand-test` never ships.

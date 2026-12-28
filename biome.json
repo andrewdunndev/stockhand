@@ -2,5 +2,107 @@
 	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
 	"vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
 	"files": { "includes": ["**", "!**/*.md"] },
-	"formatter": { "indentStyle": "tab", "lineWidth": 120 }
+	"formatter": { "indentStyle": "tab", "lineWidth": 120 },
+	"overrides": [
+		{
+			"includes": ["src/config.ts", "src/result.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["./*", "jose"],
+										"message": "Imports in src/ go one way: index, app, identity and usage, cache, config and result."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/cache.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["./*", "!./result", "jose"],
+										"message": "Imports in src/ go one way: index, app, identity and usage, cache, config and result."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/identity.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["./index", "./app", "./usage"],
+										"message": "Imports in src/ go one way: index, app, identity and usage, cache, config and result."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/usage.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["./index", "./app", "./identity", "jose"],
+										"message": "Imports in src/ go one way: index, app, identity and usage, cache, config and result."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/app.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["./index", "jose"],
+										"message": "Imports in src/ go one way: index, app, identity and usage, cache, config and result."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		}
+	]
 }
