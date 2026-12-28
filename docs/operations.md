@@ -111,7 +111,7 @@ cache. Do not use `--remote_cache_header`: Bazel 8.9.0 does not send it to a cac
   `sudo sh -c 'cat | podman secret create --replace stockhand-door -'`, restart the site, and take the old value out of
   the rule.
 
-CI tests that Bazel 9.4.0 and 8.9.0 send the header and the login with every request, from the first one
+CI tests that the newest Bazel and the last 8.x send the header and the login with every request, from the first one
 on. The rules themselves were not tried on a live domain, nor whether every plan accepts these expressions.
 In the trial of the [next section](#stop-a-flood-without-a-person), the Worker's count did not rise with requests that
 such a rule had blocked. After you turn the first rule on, check that

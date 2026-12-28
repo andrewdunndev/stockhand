@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0
+
+- The breaker refuses a name in its `env` that it does not know, and then counts and blocks nothing. Before you install
+  the new script, take out every name that is not in [`env.example`](breaker/env.example). A user unit
+  keeps its `STATE_DIRECTORY`. Then run the breaker's [`check`](docs/operations.md#stop-a-flood-without-a-person).
+- `stockhand check <file>` names every mistake in the settings of the program for your own network, and starts nothing.
+  [How to run it](docs/local.md#settings).
+- That program has a new metric, `stockhand_project_failed`. Until now, a project that failed only dropped out of the
+  metrics.
+- Alert rules for Prometheus, in [`examples/alerts.yml`](examples/alerts.yml).
+- The container image has signed provenance, as the program has since 0.3.0.
+  [How to check a release](docs/local.md#verify-a-release).
+
 ## 0.4.0
 
 - A 200 to an upload has `X-Stockhand-Outcome`: `stored`, or `known` if it was there already.

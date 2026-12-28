@@ -9,7 +9,7 @@ groups:
           absent_over_time(stockhand_project_failed[5m])
           or max_over_time(up{job="stockhand"}[5m]) == 0
 
-      # A mistake in its settings, or a database that cannot be read. The log says which.
+      # A mistake in its settings, or a database that cannot be read. The log says which. One in ci_rules is only there.
       - alert: StockhandProjectFailed
         for: 10m
         expr: stockhand_project_failed == 1

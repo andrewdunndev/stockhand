@@ -10,7 +10,6 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"check": "just check",
 		"lint": "biome check",
 		"typecheck": "wrangler types && tsc",
 		"test": "vitest run"
