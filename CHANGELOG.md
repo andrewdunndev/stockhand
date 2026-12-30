@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+Nothing changes for a user. The version follows forgehand and its libvirt plugin, and some libraries are updated.
+
 ## 0.5.0
 
 - The breaker refuses a name in its `env` that it does not know, and then counts and blocks nothing. Before you install
