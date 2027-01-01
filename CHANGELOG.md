@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0
+
+Nothing changes for a user. The version follows forgehand and its libvirt plugin, and some libraries are updated.
+
 ## 0.6.0
 
 Nothing changes for a user. The version follows forgehand and its libvirt plugin, and some libraries are updated.
